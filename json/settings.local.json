@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(try { $r = Invoke-RestMethod -Uri http://localhost:5000/api/progress; Write-Output \"Server OK\"; Write-Output \"timer: $\\($r.timer.running\\)\"; Write-Output \"study_today: $\\($r.study_today\\)\"; Write-Output \"weak_topics count: $\\($r.weak_topics.Count\\)\" } catch { Write-Output \"Server not running: $_\" })",
+      "PowerShell(try { $r = Invoke-RestMethod -Uri http://localhost:5000/api/timer; Write-Output \"timer: $\\($r.running\\), subject: $\\($r.subject_id\\)\"; $r2 = Invoke-RestMethod -Uri http://localhost:5000/api/progress; Write-Output \"progress keys: $\\($r2.PSObject.Properties.Name -join ', '\\)\" } catch { Write-Output \"Server not running: $_\" })",
+      "PowerShell(python -m pip install pypdf --quiet)",
+      "PowerShell(python -c \"import pypdf; print\\('pypdf', pypdf.__version__\\)\")"
+    ]
+  }
+}

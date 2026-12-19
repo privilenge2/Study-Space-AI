@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block title %}Study Space - My Progress{% endblock %}
+{% block page %}progress{% endblock %}
+{% block content %}
+<p class="intro">See how much you have finished, how your marks are going, and what to study each day.</p>
+
+<div class="two-col">
+  <section class="panel">
+    <div class="panel-head">
+      <h2>My Progress</h2>
+      <p>Tasks, quizzes and study time</p>
+    </div>
+    <div id="progress-summary">
+      <p class="empty">Loading progress...</p>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Grade Tracker</h2>
+      <p>Your marks and average grade</p>
+    </div>
+    <div id="grade-summary">
+      <p class="empty">Loading grades...</p>
+    </div>
+
+    <form id="mark-form" class="form" autocomplete="off">
+      <h3>Add a mark</h3>
+      <div class="form-row">
+        <label>Subject
+          <select name="subject_id" id="mark-subject" required></select>
+        </label>
+        <label>Assessment
+          <input type="text" name="name" maxlength="80" placeholder="e.g. Chapter 3 test" required>
+        </label>
+      </div>
+      <div class="form-row">
+        <label>Score
+          <input type="number" name="score" min="0" step="any" required>
+        </label>
+        <label>Out of
+          <input type="number" name="out_of" min="1" step="any" value="100" required>
+        </label>
+        <label>Date (optional)
+          <input type="date" name="date">
+        </label>
+      </div>
+      <button type="submit" class="btn">Add mark</button>
+    </form>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Study Timer</h2>
+    <p>Track how long you study today</p>
+  </div>
+  <div id="timer-area">
+    <p id="timer-subject" class="small muted">Choose a subject and press Start.</p>
+    <div class="timer-row">
+      <select id="timer-subject-select"></select>
+      <button type="button" class="btn" id="timer-toggle">Start timer</button>
+    </div>
+    <p id="timer-display" class="timer-display" hidden>00:00</p>
+    <p id="timer-today" class="small muted"></p>
+    <div id="study-breakdown"></div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>AI Helper: Study Planner</h2>
+    <p>What to study next, built from your task list</p>
+  </div>
+
+  <h3 class="plan-section-title">Which subjects will you study today?</h3>
+  <p class="small muted">Tick the subjects and set how important each one is by dragging its bar. Enter your total minutes for today and the helper will split them by importance.</p>
+  <div id="subject-prefs">
+    <p class="empty">Loading subjects...</p>
+  </div>
+  <form id="subject-plan-form" class="inline-form" autocomplete="off">
+    <label>Minutes I can study today
+      <input type="number" id="plan-minutes" name="minutes" min="0" max="600" required>
+    </label>
+    <button type="submit" class="btn">Split my minutes</button>
+  </form>
+  <div id="subject-plan-result"></div>
+  <p class="ai-note">The split follows simple rules, so it can make mistakes. Use your own judgement and check with your teacher.</p>
+
+  <details class="why">
+    <summary>How this plan is made</summary>
+    <ul>
+      <li>Only tasks that are not done are planned. They are sorted by due date first, then by priority (high, medium, low).</li>
+      <li>Each day is filled up to the minutes you entered, in that order.</li>
+      <li>No single session is longer than 45 minutes, so a long task is split across the day or across days.</li>
+      <li>Work that still does not fit in the next 7 days is shown as unscheduled, so you know to add more time.</li>
+      <li>Your minutes for today are first split across the subjects you picked, giving the most important ones their minutes first.</li>
+    </ul>
+  </details>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Weak Topics</h2>
+    <p>Quiz topics where your score was below 60%</p>
+  </div>
+  <div id="weak-topics">
+    <p class="empty">Loading...</p>
+  </div>
+</section>
+
+<div class="reset-row">
+  <button type="button" id="reset-data" class="btn secondary">Reset to sample data</button>
+  <span class="muted">This clears everything you added and puts the sample data back.</span>
+</div>
+{% endblock %}

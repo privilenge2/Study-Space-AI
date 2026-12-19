@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Study Space - Home{% endblock %}
+{% block page %}home{% endblock %}
+{% block content %}
+<p class="intro">Hello, <span id="student-name" class="editable-name" title="Click to change">friend</span>. Here is what needs doing this week.</p>
+
+<div class="home-grid">
+  <div>
+    <section class="panel" id="books-panel">
+      <div class="panel-head">
+        <h2>My Textbooks</h2>
+        <p>Your books, ready for the AI helper to scan</p>
+      </div>
+
+      <div id="book-list">
+        <p class="empty">Loading books...</p>
+      </div>
+
+      <form id="book-form" class="form" autocomplete="off">
+        <h3>Add a textbook</h3>
+        <label class="short">Subject name
+          <input type="text" name="subject_name" maxlength="40" placeholder="e.g. ICT" required>
+        </label>
+        <label class="short">Book file (PDF)
+          <input type="file" name="file" accept=".pdf,application/pdf" required>
+        </label>
+        <button type="submit" class="btn">Add book</button>
+        <p class="small muted">The book is added as a subject. Only its text is read so the helper can make quizzes; nothing is sent anywhere else.</p>
+      </form>
+    </section>
+  </div>
+
+  <div>
+    <section class="panel" id="work-panel">
+      <div class="panel-head">
+        <h2>My Work</h2>
+        <p>Homework, tests and projects in one list</p>
+      </div>
+
+      <div id="study-next" class="next-box"></div>
+
+      <form id="task-form" class="form" autocomplete="off">
+        <h3>Add work</h3>
+        <label>Task
+          <input type="text" name="title" maxlength="120" placeholder="e.g. Finish science worksheet" required>
+        </label>
+        <div class="form-row">
+          <label>Subject
+            <select name="subject_id" id="task-subject" required></select>
+          </label>
+          <label>Type
+            <select name="type">
+              <option>Homework</option>
+              <option>Test</option>
+              <option>Project</option>
+              <option>Revision</option>
+            </select>
+          </label>
+          <label>Due date
+            <input type="date" name="due" required>
+          </label>
+          <label>Minutes needed
+            <input type="number" name="minutes" min="5" max="240" value="30" required>
+          </label>
+          <label>Priority
+            <select name="priority">
+              <option value="high">High</option>
+              <option value="medium" selected>Medium</option>
+              <option value="low">Low</option>
+            </select>
+          </label>
+        </div>
+        <button type="submit" class="btn">Add task</button>
+      </form>
+
+      <h3 class="list-title">To do</h3>
+      <ul id="task-list" class="task-list">
+        <li class="empty">Loading tasks...</li>
+      </ul>
+    </section>
+  </div>
+</div>
+{% endblock %}

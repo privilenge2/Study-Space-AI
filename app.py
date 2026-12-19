@@ -1,0 +1,1683 @@
+import json
+import os
+import re
+import subprocess
+import threading
+import urllib.error
+import urllib.request
+import uuid
+from datetime import date, datetime as dt, timedelta, timezone
+from pathlib import Path
+
+from flask import Flask, jsonify, render_template, request
+import pymupdf
+
+from dotenv import load_dotenv
+from google import genai
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / "api.env")
+DATA_DIR = BASE_DIR / "data"
+DATA_FILE = DATA_DIR / "data.json"
+SAMPLE_FILE = DATA_DIR / "sample_data.json"
+QUESTIONS_FILE = DATA_DIR / "questions.json"
+BOOKS_DIR = DATA_DIR / "books"   # extracted text of uploaded textbooks
+TESSERACT_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+TESSDATA_DIR = DATA_DIR / "tessdata"
+
+app = Flask(__name__)
+
+# Quizzes in progress live in memory; finished scores are saved to data.json.
+ACTIVE_QUIZZES = {}
+ACTIVE_TIMER = {}   # timer_id -> { subject_id, started_at }
+OCR_PROGRESS = {}   # book_id -> {"done": pages, "total": pages} | {"error": msg}
+
+COLORS = ["blue", "green", "orange", "purple", "red", "teal"]
+PRIORITIES = ["high", "medium", "low"]
+PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
+TASK_TYPES = ["Homework", "Test", "Project", "Revision"]
+GRADE_BANDS = [(90, "A*"), (80, "A"), (70, "B"), (60, "C"), (50, "D"), (40, "E"), (0, "U")]
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+STOPWORDS = set("""a an the and or but if then than that this these those of to in on at by for with from as is are was
+were be been being it its it's their there here what which who whom whose when where why how not no yes do does did
+done can could should would will shall may might must have has had you your yours we our ours they them he she his
+her him i me my mine into about over under between among during before after above below up down out off again very
+too also just some any many much more most other another each every all both few own same so only such get got make
+made use used using find found know known think said says say one two three also may many mr mrs ms dr chapter unit
+page pages figure table example examples exercise exercises question questions answer answers""".split())
+FILLER_STARTS = ("however", "therefore", "moreover", "meanwhile", "although", "because", "also", "then", "thus", "for example", "in addition")
+
+
+# ---------- storage helpers ----------
+
+def _new_id(prefix):
+    return prefix + "_" + uuid.uuid4().hex[:8]
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+
+
+def fresh_sample_data():
+    raw = _read_json(SAMPLE_FILE)
+    today = date.today()
+    data = {
+        "student_name": "",
+        "daily_minutes": raw.get("daily_minutes", 60),
+        "subjects": raw.get("subjects", []),
+        "tasks": [],
+        "notes": raw.get("notes", []),
+        "marks": [],
+        "quiz_levels": {},
+        "quiz_history": [],
+        "study_sessions": [],
+        "subject_prefs": [],
+        "textbooks": [],
+    }
+    for t in raw.get("tasks", []):
+        task = {k: v for k, v in t.items() if k != "due_offset_days"}
+        task["due"] = (today + timedelta(days=t.get("due_offset_days", 0))).isoformat()
+        data["tasks"].append(task)
+    for m in raw.get("marks", []):
+        mark = {k: v for k, v in m.items() if k != "date_offset_days"}
+        mark["date"] = (today + timedelta(days=m.get("date_offset_days", 0))).isoformat()
+        data["marks"].append(mark)
+    return data
+
+
+def load_data():
+    if DATA_FILE.exists():
+        return _read_json(DATA_FILE)
+    data = fresh_sample_data()
+    save_data(data)
+    return data
+
+
+def save_data(data):
+    _write_json(DATA_FILE, data)
+
+
+def reset_data():
+    data = fresh_sample_data()
+    save_data(data)
+    ACTIVE_QUIZZES.clear()
+    return data
+
+
+def load_questions():
+    return _read_json(QUESTIONS_FILE)
+
+
+def _parse_date(value):
+    try:
+        return date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _subject_map(data):
+    return {s["id"]: s for s in data.get("subjects", [])}
+
+
+def _subject_key(name):
+    return (name or "").strip().lower()
+
+
+def _day_label(offset, day):
+    if offset == 0:
+        return "Today"
+    if offset == 1:
+        return "Tomorrow"
+    return f"{WEEKDAYS[day.weekday()]} {day.day} {MONTHS[day.month - 1]}"
+
+
+def _due_label(due, today):
+    if due is None:
+        return "No date"
+    diff = (due - today).days
+    if diff == 0:
+        return "Today"
+    if diff == 1:
+        return "Tomorrow"
+    if diff == -1:
+        return "Yesterday"
+    return f"{WEEKDAYS[due.weekday()]} {due.day} {MONTHS[due.month - 1]}"
+
+
+def _error(message, code=400):
+    return jsonify({"error": message}), code
+
+
+# ---------- tasks ----------
+
+def _enrich_task(task, today):
+    due = _parse_date(task.get("due"))
+    days_left = (due - today).days if due else None
+    if task.get("done"):
+        status = "done"
+    elif days_left is None:
+        status = "later"
+    elif days_left < 0:
+        status = "overdue"
+    elif days_left == 0:
+        status = "today"
+    elif days_left <= 2:
+        status = "soon"
+    else:
+        status = "later"
+    enriched = dict(task)
+    enriched["days_left"] = days_left
+    enriched["due_label"] = _due_label(due, today)
+    enriched["status"] = status
+    return enriched
+
+
+# ---------- AI Helper 1: study planner (rule based) ----------
+
+def build_plan(data, today=None, days=7):
+    """Sort tasks by due date then priority and fill each day up to the daily minutes.
+
+    Rules:
+      1. Tasks that are not done are sorted by due date (earliest first), then priority.
+      2. Each day gets the student's daily minutes, filled in that order.
+      3. One study session is at most 45 minutes, so a big task is split into pieces.
+      4. Work that does not fit in the 7 days is reported as unscheduled.
+    """
+    today = today or date.today()
+    try:
+        daily = int(data.get("daily_minutes") or 0)
+    except (TypeError, ValueError):
+        daily = 0
+    daily = max(0, min(daily, 600))
+    subs = _subject_map(data)
+
+    pending = [t for t in data.get("tasks", []) if not t.get("done")]
+
+    def sort_key(t):
+        due = _parse_date(t.get("due")) or date.max
+        return (due, PRIORITY_RANK.get(t.get("priority"), 1), t.get("title", ""))
+
+    pending.sort(key=sort_key)
+    remaining = {t["id"]: max(0, int(t.get("minutes") or 0)) for t in pending}
+
+    plan_days = []
+    for offset in range(days):
+        day = today + timedelta(days=offset)
+        budget = daily
+        sessions = []
+        for t in pending:
+            if budget <= 0:
+                break
+            left = remaining[t["id"]]
+            if left <= 0:
+                continue
+            length = min(left, budget, 45)
+            remaining[t["id"]] -= length
+            budget -= length
+            sub = subs.get(t.get("subject_id"))
+            sessions.append({
+                "task_id": t["id"],
+                "title": t.get("title", "Task"),
+                "subject_name": sub["name"] if sub else "No subject",
+                "subject_color": sub.get("color", "blue") if sub else "blue",
+                "due": t.get("due"),
+                "due_label": _due_label(_parse_date(t.get("due")), today),
+                "priority": t.get("priority", "medium"),
+                "minutes": length,
+                "overdue": bool(_parse_date(t.get("due")) and _parse_date(t.get("due")) < today),
+            })
+        plan_days.append({
+            "date": day.isoformat(),
+            "label": _day_label(offset, day),
+            "sessions": sessions,
+            "total_minutes": daily - budget,
+        })
+
+    study_next = None
+    for d in plan_days:
+        if d["sessions"]:
+            study_next = dict(d["sessions"][0])
+            study_next["day_label"] = d["label"]
+            break
+
+    return {
+        "daily_minutes": daily,
+        "days": plan_days,
+        "study_next": study_next,
+        "unscheduled_minutes": sum(remaining.values()),
+        "total_planned_minutes": sum(d["total_minutes"] for d in plan_days),
+    }
+
+
+# ---------- grade tracker ----------
+
+def grade_band(percent):
+    for cut, band in GRADE_BANDS:
+        if percent >= cut:
+            return band
+    return "U"
+
+
+def grade_summary(data):
+    result = []
+    for s in data.get("subjects", []):
+        marks = [m for m in data.get("marks", []) if m.get("subject_id") == s["id"]]
+        marks.sort(key=lambda m: (m.get("date") or "", m.get("id", "")))
+        enriched = []
+        for m in marks:
+            try:
+                out_of = float(m.get("out_of") or 0)
+                score = float(m.get("score") or 0)
+            except (TypeError, ValueError):
+                out_of, score = 0.0, 0.0
+            pct = (score / out_of * 100) if out_of > 0 else 0.0
+            enriched.append({**m, "percent": round(pct, 1)})
+        result.append({
+            "subject_id": s["id"],
+            "name": s["name"],
+            "color": s.get("color", "blue"),
+            "marks": enriched,
+            "average": round(sum(m["percent"] for m in enriched) / len(enriched), 1) if enriched else None,
+            "band": grade_band(sum(m["percent"] for m in enriched) / len(enriched)) if enriched else None,
+        })
+    all_enriched = []
+    for r in result:
+        for m in r["marks"]:
+            all_enriched.append(m["percent"])
+    overall_avg = round(sum(all_enriched) / len(all_enriched), 1) if all_enriched else None
+    return {
+        "subjects": result,
+        "overall_average": overall_avg,
+        "overall_band": grade_band(overall_avg) if overall_avg is not None else None,
+    }
+
+
+# ---------- AI Helper 2: quiz maker (question bank + rules) ----------
+
+def _public_question(q):
+    return {"id": q["id"], "topic": q["topic"], "level": q["level"], "question": q["question"], "options": q["options"]}
+
+
+def quiz_catalog(data, questions=None):
+    questions = questions if questions is not None else load_questions()
+    levels = data.get("quiz_levels", {})
+    catalog = []
+    for s in data.get("subjects", []):
+        key = _subject_key(s["name"])
+        qs = [q for q in questions if q["subject"] == key]
+        topics = []
+        for topic in sorted({q["topic"] for q in qs}):
+            tqs = [q for q in qs if q["topic"] == topic]
+            topics.append({
+                "topic": topic,
+                "count": len(tqs),
+                "level": max(1, min(3, int(levels.get(f"{key}:{topic}", 1)))),
+            })
+        catalog.append({"id": s["id"], "name": s["name"], "color": s.get("color", "blue"), "topics": topics})
+    return catalog
+
+
+def _topic_questions(questions, subject_key, topic):
+    return [q for q in questions if q["subject"] == subject_key and q["topic"] == topic]
+
+
+def _next_question(state, questions):
+    """Pick the closest unasked question to the student's current level."""
+    left = [q for q in _topic_questions(questions, state["subject_key"], state["topic"]) if q["id"] not in state["asked"]]
+    if not left:
+        return None
+    left.sort(key=lambda q: (abs(q["level"] - state["level"]), q["level"], q["id"]))
+    return left[0]
+
+
+def start_quiz(data, subject_id, topic):
+    questions = load_questions()
+    sub = _subject_map(data).get(subject_id)
+    if not sub:
+        return None, "Subject not found."
+    key = _subject_key(sub["name"])
+    topic_qs = _topic_questions(questions, key, topic)
+    if not topic_qs:
+        return None, "There are no quiz questions for that topic yet."
+    try:
+        start_level = int(data.get("quiz_levels", {}).get(f"{key}:{topic}", 1))
+    except (TypeError, ValueError):
+        start_level = 1
+    start_level = max(1, min(3, start_level))
+    state = {
+        "id": _new_id("q"),
+        "subject": sub["name"],
+        "subject_id": subject_id,
+        "subject_key": key,
+        "topic": topic,
+        "level": start_level,
+        "start_level": start_level,
+        "asked": [],
+        "correct": 0,
+        "wrong": 0,
+        "results": [],
+        "current": None,
+    }
+    q = _next_question(state, questions)
+    state["asked"].append(q["id"])
+    state["current"] = q["id"]
+    ACTIVE_QUIZZES[state["id"]] = state
+    return {
+        "quiz_id": state["id"],
+        "subject": sub["name"],
+        "topic": topic,
+        "start_level": start_level,
+        "total": len(topic_qs),
+        "question": _public_question(q),
+        "number": 1,
+    }, None
+
+
+def answer_quiz(data, quiz_id, choice):
+    state = ACTIVE_QUIZZES.get(quiz_id)
+    if not state:
+        return None, "That quiz is no longer active. Please start a new one."
+    questions = load_questions()
+    q = next((x for x in questions if x["id"] == state["current"]), None)
+    if q is None:
+        return None, "Question not found."
+    try:
+        choice = int(choice)
+    except (TypeError, ValueError):
+        return None, "Pick an answer first."
+    if choice < 0 or choice >= len(q["options"]):
+        return None, "Pick an answer first."
+
+    was_correct = choice == q["answer"]
+    if was_correct:
+        state["correct"] += 1
+        new_level = min(3, q["level"] + 1)
+    else:
+        state["wrong"] += 1
+        new_level = max(1, q["level"] - 1)
+    state["level"] = new_level
+    state["results"].append({
+        "question": q["question"],
+        "chosen": q["options"][choice],
+        "correct_answer": q["options"][q["answer"]],
+        "was_correct": was_correct,
+        "explanation": q["explanation"],
+    })
+
+    result = {
+        "was_correct": was_correct,
+        "correct_index": q["answer"],
+        "correct_answer": q["options"][q["answer"]],
+        "explanation": q["explanation"],
+        "score": state["correct"],
+        "wrong": state["wrong"],
+        "next_level": new_level,
+    }
+
+    nxt = _next_question(state, questions)
+    if nxt is None:
+        total = state["correct"] + state["wrong"]
+        data.setdefault("quiz_levels", {})[f"{state['subject_key']}:{state['topic']}"] = state["level"]
+        history = data.setdefault("quiz_history", [])
+        history.append({
+            "subject": state["subject"],
+            "topic": state["topic"],
+            "score": state["correct"],
+            "total": total,
+            "level_reached": state["level"],
+            "date": date.today().isoformat(),
+        })
+        data["quiz_history"] = history[-20:]
+        save_data(data)
+        ACTIVE_QUIZZES.pop(quiz_id, None)
+        result.update({
+            "done": True,
+            "total": total,
+            "summary": {
+                "score": state["correct"],
+                "total": total,
+                "level_reached": state["level"],
+                "results": state["results"],
+            },
+        })
+    else:
+        state["asked"].append(nxt["id"])
+        state["current"] = nxt["id"]
+        result.update({
+            "done": False,
+            "question": _public_question(nxt),
+            "number": len(state["asked"]),
+            "total": len(_topic_questions(questions, state["subject_key"], state["topic"])),
+        })
+    return result, None
+
+
+# ---------- AI Helper 3: textbook scanner (quiz from a real book) ----------
+
+def _book_text_path(book_id):
+    return BOOKS_DIR / f"{book_id}.txt"
+
+
+def _load_book_text(book_id):
+    path = _book_text_path(book_id)
+    if not path.exists():
+        return None
+    return path.read_text(encoding="utf-8")
+
+
+def _extract_pdf_text(file_storage):
+    return "\n".join(_extract_pdf_text_from_bytes(file_storage.read()))
+
+
+def _ocr_available():
+    return TESSERACT_EXE.exists()
+
+
+def _ocr_page(page, lang, tmp_dir):
+    pix = page.get_pixmap(dpi=200)
+    img_path = tmp_dir / f"ocr_{uuid.uuid4().hex[:8]}.png"
+    pix.save(img_path)
+    try:
+        result = subprocess.run(
+            [str(TESSERACT_EXE), str(img_path), "stdout", "-l", lang, "--psm", "3"],
+            capture_output=True, timeout=120, encoding="utf-8", errors="replace",
+            env={**os.environ, "TESSDATA_PREFIX": str(TESSDATA_DIR)},
+        )
+        return result.stdout
+    finally:
+        img_path.unlink(missing_ok=True)
+
+
+def _ocr_book_task(book_id, pdf_bytes, lang):
+    """Read a scanned book page by page in the background, writing text as it goes."""
+    tmp_dir = BOOKS_DIR
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        total = doc.page_count
+        OCR_PROGRESS[book_id] = {"done": 0, "total": total}
+        chunks = []
+        for page in doc:
+            try:
+                chunks.append(_ocr_page(page, lang, tmp_dir))
+            except Exception:
+                chunks.append("")
+            OCR_PROGRESS[book_id] = {"done": len(chunks), "total": total}
+        doc.close()
+        text = _clean_text("\n".join(chunks))
+        if len(text) < 200:
+            OCR_PROGRESS[book_id] = {"error": "The pages were read, but almost no text came out. Try a clearer PDF or a different language."}
+            return
+        _book_text_path(book_id).write_text(text, encoding="utf-8")
+        OCR_PROGRESS[book_id] = {"done": total, "total": total, "ready": True}
+    except Exception as e:
+        OCR_PROGRESS[book_id] = {"error": f"Reading the book failed: {e}"}
+
+
+def _clean_text(raw):
+    text = re.sub(r"\r", "\n", raw)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{2,}", "\n", text)
+    return text.strip()
+
+
+def _split_sentences(text):
+    parts = re.split(r"(?<=[.!?])\s+", text.replace("\n", " "))
+    return [s.strip() for s in parts if s and len(s.strip()) > 0]
+
+
+def _content_words(sentence):
+    # Bengali (and other Indic) letters are base + combining marks; \w drops the
+    # marks, splitting words apart. Match the Bengali block and Latin explicitly.
+    words = re.findall(r"[\u0980-\u09FFa-zA-Z][\u0980-\u09FFa-zA-Z'-]*", sentence.lower())
+    return [w for w in words if w not in STOPWORDS and len(w) > 2]
+
+
+def _scan_book(text, query):
+    """Find the book sentences most relevant to what the student asked for.
+
+    Rule-based scanning: every content word of the question scores a point for
+    each book sentence that contains it, with longer questions counting the
+    rarer words more. The top matches become the study extract.
+    """
+    sentences = _split_sentences(text)
+    query_words = set(_content_words(query))
+    if not query_words or not sentences:
+        return []
+    scored = []
+    for i, s in enumerate(sentences):
+        words = _content_words(s)
+        if not words:
+            continue
+        overlap = query_words.intersection(words)
+        if not overlap:
+            continue
+        score = len(overlap) / (len(words) ** 0.5)
+        scored.append((score, i, s))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    picked = [s for _, _, s in scored[:8]]
+    picked.sort(key=lambda s: sentences.index(s))
+    return picked
+
+
+def _make_options(correct, distractor_pool):
+    """Build a 4-option multiple-choice row around the correct answer."""
+    pool = []
+    seen = {correct.lower()}
+    for cand in distractor_pool:
+        c = cand.strip()
+        if c and c.lower() not in seen and len(c) < 90:
+            pool.append(c)
+            seen.add(c.lower())
+        if len(pool) >= 3:
+            break
+    if len(pool) < 3:
+        return None
+    options = pool + [correct]
+    return options
+
+
+def _generate_book_questions(text, query, count=6):
+    """Turn the scanned extract into quiz questions.
+
+    Rule-based generation from the book itself, no fixed answers.
+    Questions stay short (under ~2 lines): only the first 160 characters of a
+    sentence are used, and overlong sentences are skipped entirely.
+    """
+    extract = _scan_book(text, query)
+    if not extract:
+        return []
+    sentences = _split_sentences(text)
+    questions = []
+    used_sentences = set()
+    for sent in extract:
+        if len(questions) >= count:
+            break
+        if sent in used_sentences:
+            continue
+        used_sentences.add(sent)
+        words = _content_words(sent)
+        if len(words) < 3 or len(sent) > 200:
+            continue
+        # Skip headings/labels: a gap needs a real sentence, mostly letters.
+        plain = sent.replace("______", "")
+        letters = len(re.findall(r"[\u0980-\u09FFA-Za-z]", plain))
+        if letters < 20 or letters / max(1, len(plain)) < 0.6:
+            continue
+        original_tokens = re.findall(r"[\u0980-\u09FFa-zA-Z][\u0980-\u09FFa-zA-Z'-]+|[^\s\u0980-\u09FFA-Za-z]+", sent)
+        candidates = [t for t in original_tokens if t.lower() in set(words) and len(t) > 3]
+        if not candidates:
+            continue
+        # blank out the most informative word, not a label or number
+        target = max(candidates, key=lambda t: len(t))
+        gap = list(original_tokens)
+        idx = gap.index(target)
+        answer = gap[idx]
+        gap[idx] = "______"
+        # rebuild the sentence with single spaces; punctuation hugs the word before it
+        parts = []
+        for tok in gap:
+            if re.match(r"^[.,;:!?)\]]", tok) and parts:
+                parts[-1] += tok
+            elif re.match(r"^[([{'\"]", tok) and parts and re.match(r"^[([{'\"]", parts[-1][-1:]):
+                parts[-1] += tok
+            else:
+                parts.append(tok)
+        gap_text = " ".join(parts)
+        if len(gap_text) > 180:
+            continue
+        distractors = [w for s2 in extract for w in _content_words(s2) if w not in (answer.lower(),)]
+        options = _make_options(answer, distractors)
+        if not options:
+            continue
+        import random
+        random.shuffle(options)
+        questions.append({
+            "id": _new_id("bq"),
+            "type": "gap",
+            "question": 'Fill the gap: "' + gap_text + '"',
+            "options": options,
+            "answer": options.index(answer),
+            "explanation": "From your book: " + sent,
+        })
+    for sent in extract:
+        if len(questions) >= count:
+            break
+        if sent in used_sentences:
+            continue
+        used_sentences.add(sent)
+        tokens = [t for t in re.findall(r"[\u0980-\u09FFa-zA-Z][\u0980-\u09FFa-zA-Z'-]+", sent) if len(t) > 5]
+        if len(tokens) < 2:
+            continue
+        target = tokens[0]
+        others = [t for s2 in sentences for t in re.findall(r"[\u0980-\u09FFa-zA-Z][\u0980-\u09FFa-zA-Z'-]+", s2)
+                  if len(t) > 5 and t.lower() != target.lower()]
+        options = _make_options(target, others)
+        if not options:
+            continue
+        import random
+        random.shuffle(options)
+        questions.append({
+            "id": _new_id("bq"),
+            "type": "word",
+            "question": 'From your book, which word appears in: "' + (sent[:130] + ("..." if len(sent) > 130 else "")) + '"?',
+            "options": options,
+            "answer": options.index(target),
+            "explanation": "The book sentence was: " + sent,
+        })
+    return questions[:count]
+
+
+ACTIVE_BOOK_QUIZZES = {}
+
+MIN_QUESTIONS = 5
+
+
+def _book_subject_name(book_id):
+    data = load_data()
+    book = next((b for b in data.get("textbooks", []) if b["id"] == book_id), None)
+    if not book:
+        return "Book"
+    return book.get("name", "Book")
+
+
+def start_book_quiz(book_id, query):
+    text = _load_book_text(book_id)
+    if text is None:
+        return None, "This book is still being read, or its text is missing. Check the Home page."
+    # first try the topic the student asked for
+    qs = _generate_book_questions(text, query)
+    if not qs:
+        return None, "The helper could not find anything about that in the book. Try different words."
+    if len(qs) < MIN_QUESTIONS:
+        # top the quiz up with questions from the rest of the book: scan again
+        # with the whole topic vocabulary so other sentences join the extract
+        seen = {q["id"] for q in qs}
+        all_words = " ".join(_content_words(text)[:40])
+        for q in _generate_book_questions(text, all_words, count=12):
+            if len(qs) >= MIN_QUESTIONS:
+                break
+            if q["id"] not in seen:
+                qs.append(q)
+                seen.add(q["id"])
+    if len(qs) < MIN_QUESTIONS:
+        return None, "There is not enough readable content in this book for a quiz yet."
+    state = {
+        "id": _new_id("bk"),
+        "book_id": book_id,
+        "query": query,
+        "subject_name": _book_subject_name(book_id),
+        "questions": {q["id"]: q for q in qs},
+        "order": [q["id"] for q in qs],
+        "correct": 0,
+        "results": [],
+    }
+    ACTIVE_BOOK_QUIZZES[state["id"]] = state
+    first_id = state["order"][0]
+    first = {k: v for k, v in state["questions"][first_id].items() if k != "answer"}
+    return {
+        "quiz_id": state["id"],
+        "total": len(qs),
+        "number": 1,
+        "question": first,
+    }, None
+
+
+def answer_book_quiz(quiz_id, question_id, choice):
+    state = ACTIVE_BOOK_QUIZZES.get(quiz_id)
+    if not state:
+        return None, "That quiz is no longer active. Scan the book again."
+    stored = state["questions"].get(question_id)
+    if stored is None:
+        return None, "Question not found in this quiz."
+    try:
+        choice = int(choice)
+    except (TypeError, ValueError):
+        return None, "Pick an answer first."
+    if choice < 0 or choice >= len(stored["options"]):
+        return None, "Pick an answer first."
+    was_correct = choice == stored["answer"]
+    if was_correct:
+        state["correct"] += 1
+    state["results"].append({
+        "question": stored["question"],
+        "chosen": stored["options"][choice],
+        "correct_answer": stored["options"][stored["answer"]],
+        "was_correct": was_correct,
+        "explanation": stored["explanation"],
+    })
+    state.setdefault("asked", []).append(question_id)
+    remaining = [qid for qid in state["order"] if qid not in state["asked"]]
+    result = {
+        "was_correct": was_correct,
+        "correct_index": stored["answer"],
+        "correct_answer": stored["options"][stored["answer"]],
+        "explanation": stored["explanation"],
+        "score": state["correct"],
+        "number": len(state["asked"]),
+        "total": len(state["order"]),
+    }
+    if not remaining:
+        ACTIVE_BOOK_QUIZZES.pop(quiz_id, None)
+        result["done"] = True
+        total = len(state["order"])
+        result["summary"] = {"score": state["correct"], "total": total, "results": state["results"]}
+        # a score under 3 marks the topic as weak, feeding My Progress
+        if state["correct"] < 3:
+            data = load_data()
+            history = data.setdefault("quiz_history", [])
+            history.append({
+                "subject": state.get("subject_name", "Book"),
+                "topic": state["query"] or "Book reading",
+                "score": state["correct"],
+                "total": total,
+                "level_reached": 1,
+                "date": date.today().isoformat(),
+            })
+            data["quiz_history"] = history[-20:]
+            save_data(data)
+    else:
+        nxt_id = remaining[0]
+        nxt = {k: v for k, v in state["questions"][nxt_id].items() if k != "answer"}
+        result["done"] = False
+        result["question"] = nxt
+    return result, None
+
+
+# ---------- AI Helper 4: kid-mode explainer ----------
+
+KID_OPENINGS = [
+    "Okay, imagine your teacher told you nothing and you had to work it out yourself. Here is the simple version.",
+    "Right, let's pretend this is the easiest thing in the world. Here we go.",
+    "Think of it like a story. Here is what is happening.",
+]
+
+KID_ANALOGIES = {
+    "cell": "a tiny room in a huge LEGO castle — every room has a job",
+    "cells": "tiny rooms in a huge LEGO castle — every room has a job",
+    "equation": "a see-saw that must stay balanced; whatever you do to one side you must do to the other",
+    "equations": "see-saws that must stay balanced; whatever you do to one side you must do to the other",
+    "fraction": "a cake cut into equal slices — the bottom number says how many slices, the top says how many you took",
+    "fractions": "cakes cut into equal slices — the bottom number says how many slices, the top says how many you took",
+    "gravity": "an invisible hand always pulling everything down towards the ground",
+    "atom": "a tiny solar system, with the nucleus as the sun and electrons as planets",
+    "atoms": "tiny solar systems, with the nucleus as the sun and electrons as planets",
+    "energy": "the power-up tokens in a game — they get spent to make things happen",
+    "photosynthesis": "the plant's kitchen: sunlight is the cooker, water and air are the ingredients",
+    "ecosystem": "a neighbourhood where every animal and plant has a job that helps the others",
+    "paragraph": "a little train: the engine is your point, the carriages are your evidence and explanation",
+    "grammar": "the traffic rules of a language — they keep sentences from crashing",
+}
+
+
+def _pick_analogy(topic_words):
+    for w in topic_words:
+        if w in KID_ANALOGIES:
+            return KID_ANALOGIES[w]
+    return None
+
+
+AI_SETTINGS_FILE = DATA_DIR / "ai_settings.json"
+
+
+def _ai_api_key():
+    if os.environ.get("GEMINI_API_KEY"):
+        return os.environ["GEMINI_API_KEY"]
+    if AI_SETTINGS_FILE.exists():
+        try:
+            return _read_json(AI_SETTINGS_FILE).get("gemini_api_key", "")
+        except Exception:
+            return ""
+    return ""
+
+
+def _save_ai_key(key):
+    _write_json(AI_SETTINGS_FILE, {"gemini_api_key": key})
+
+
+def _call_gemini(api_key, prompt):
+    """Generate an explanation using Google's Gemini API."""
+
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY was not found.")
+
+    client = genai.Client(api_key=api_key)
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+    )
+
+    if not response.text:
+        raise RuntimeError("Gemini returned an empty response.")
+
+    return response.text.strip()
+
+
+def _ai_explain(api_key, subject_name, topic, extract):
+    """Explain a topic simply, using textbook content when available."""
+
+    book_context = "\n\n".join(extract)[:6000]
+
+    if book_context:
+        source_instruction = f"""
+The student has uploaded a textbook containing these passages:
+
+{book_context}
+
+Use these passages as your primary source.
+You may use your general knowledge to clarify ideas
+that the passages do not explain.
+"""
+    else:
+        source_instruction = """
+No textbook passages are available.
+Use your general knowledge to explain the topic accurately.
+"""
+
+    prompt = f"""
+You are a friendly tutor helping a school student.
+
+Subject: {subject_name}
+Topic: {topic}
+
+Explain this topic using very simple words.
+
+{source_instruction}
+
+Follow these rules:
+- Start with a simple definition.
+- Give one analogy starting with "Imagine..."
+- Include at most 3 short bullet points.
+- Keep the entire explanation under 150 words.
+- Be accurate and educational.
+- Avoid unnecessarily complicated terminology.
+"""
+
+    return _call_gemini(api_key, prompt)
+
+
+def explain_like_kid(data, subject_id, topic, query):
+    """Explain a topic simply.
+
+    First scans the student's textbooks for the topic. If an AI key is set,
+    the extract is sent to a free AI API which answers using the book first.
+    Without a key it falls back to the rule-based explainer.
+    """
+    subject = _subject_map(data).get(subject_id)
+    subject_name = subject["name"] if subject else "your subject"
+    topic_words = _content_words(topic + " " + query)
+    book_lines = []
+    used_books = []
+    books = data.get("textbooks", [])
+    for b in books:
+        text = _load_book_text(b["id"])
+        if not text:
+            continue
+        lines = _scan_book(text, topic + " " + query)
+        if lines:
+            used_books.append(b["name"])
+        book_lines.extend(lines[:4])
+
+    api_key = _ai_api_key()
+    if api_key:
+        try:
+            reply = _ai_explain(api_key, subject_name, topic, book_lines)
+            return {
+                "subject": subject_name,
+                "topic": topic,
+                "ai": True,
+                "steps": [{"kind": "ai", "text": reply}],
+                "used_books": used_books,
+                "note": "Answered by a free AI using your book as its source — it can still make mistakes, so check with your teacher.",
+            }
+        except Exception:
+            app.logger.exception("Gemini API request failed")
+            fallback_note = (
+                "Gemini could not generate an explanation. "
+                "Showing the simpler offline explanation instead."
+            )
+    else:
+        fallback_note = None
+
+    explanation = [
+        {"kind": "say", "text": f"Let's talk about {topic} in {subject_name}."},
+    ]
+    analogy = _pick_analogy(topic_words)
+    if analogy:
+        explanation.append({"kind": "imagine", "text": f"Imagine {analogy}."})
+    if book_lines:
+        simple = []
+        for line in book_lines[:4]:
+            short = line if len(line) < 180 else line[:177].rsplit(" ", 1)[0] + "..."
+            simple.append(short)
+        explanation.append({"kind": "book", "text": "Your book says it like this: " + " ".join(simple[:2])})
+        if len(simple) > 2:
+            explanation.append({"kind": "book", "text": "And this bit too: " + " ".join(simple[2:4])})
+        explanation.append({"kind": "say", "text": "So the big idea is: these bits of the book all talk about " + topic + ", and together they show how it works."})
+    else:
+        explanation.append({
+            "kind": "say",
+            "text": f"I could not find {topic} in your textbooks. Upload the book on this page, or ask me again with the exact words your book uses.",
+        })
+    explanation.append({"kind": "check", "text": "Quick check: can you say what " + topic + " means in one sentence, without looking? If yes, you have got it."})
+    if fallback_note:
+        explanation.append({"kind": "say", "text": fallback_note})
+    return {
+        "subject": subject_name,
+        "topic": topic,
+        "ai": False,
+        "steps": explanation,
+        "used_books": used_books,
+        "note": "The explainer scans your uploaded books and follows simple rules, so it can make mistakes. Check with your teacher.",
+    }
+
+
+# ---------- textbook CRUD ----------
+
+def list_textbooks(data):
+    out = []
+    for b in data.get("textbooks", []):
+        text = _load_book_text(b["id"])
+        out.append({
+            "id": b["id"],
+            "name": b["name"],
+            "subject_id": b.get("subject_id", ""),
+            "pages": b.get("pages", 0),
+            "chars": len(text) if text else 0,
+            "status": b.get("status", "ready"),
+        })
+    return out
+
+
+# ---------- page payloads ----------
+
+def overview_payload(data):
+    today = date.today()
+    subs = _subject_map(data)
+    subjects = []
+    for s in data.get("subjects", []):
+        st = [t for t in data.get("tasks", []) if t.get("subject_id") == s["id"]]
+        done = sum(1 for t in st if t.get("done"))
+        subjects.append({**s, "total": len(st), "done": done, "pending": len(st) - done})
+    tasks = []
+    for t in data.get("tasks", []):
+        enriched = _enrich_task(t, today)
+        sub = subs.get(t.get("subject_id"))
+        enriched["subject_name"] = sub["name"] if sub else "No subject"
+        enriched["subject_color"] = sub.get("color", "blue") if sub else "blue"
+        tasks.append(enriched)
+    tasks.sort(key=lambda t: (
+        bool(t.get("done")),
+        _parse_date(t.get("due")) or date.max,
+        PRIORITY_RANK.get(t.get("priority"), 1),
+    ))
+    plan = build_plan(data, today)
+    return {
+        "student_name": data.get("student_name", "Student"),
+        "subjects": subjects,
+        "tasks": tasks,
+        "study_next": plan["study_next"],
+        "today_minutes": plan["days"][0]["total_minutes"] if plan["days"] else 0,
+        "daily_minutes": plan["daily_minutes"],
+    }
+
+
+def learning_payload(data):
+    subs = _subject_map(data)
+    notes = []
+    for n in data.get("notes", []):
+        sub = subs.get(n.get("subject_id"))
+        notes.append({
+            **n,
+            "subject_name": sub["name"] if sub else "No subject",
+            "subject_color": sub.get("color", "blue") if sub else "blue",
+        })
+    notes.sort(key=lambda n: (n["subject_name"], n.get("title", "")))
+    return {
+        "subjects": [{"id": s["id"], "name": s["name"], "color": s.get("color", "blue")} for s in data.get("subjects", [])],
+        "notes": notes,
+        "quiz": quiz_catalog(data),
+    }
+
+
+def progress_payload(data):
+    today = date.today()
+    per_subject = []
+    for s in data.get("subjects", []):
+        st = [t for t in data.get("tasks", []) if t.get("subject_id") == s["id"]]
+        done = sum(1 for t in st if t.get("done"))
+        per_subject.append({
+            "subject_id": s["id"],
+            "name": s["name"],
+            "color": s.get("color", "blue"),
+            "total": len(st),
+            "done": done,
+            "percent": round(done / len(st) * 100) if st else 0,
+        })
+    tasks = data.get("tasks", [])
+    done_total = sum(1 for t in tasks if t.get("done"))
+    plan = build_plan(data, today)
+    today_sessions = [s for s in data.get("study_sessions", []) if s.get("date") == today.isoformat()]
+    study_today = sum(s["minutes"] for s in today_sessions)
+    by_subject = {}
+    for s in data.get("study_sessions", []):
+        sid = s.get("subject_id")
+        if sid:
+            by_subject[sid] = (by_subject.get(sid) or 0) + s["minutes"]
+    sub_times = []
+    for sub in data.get("subjects", []):
+        mins = by_subject.get(sub["id"], 0)
+        if mins:
+            sub_times.append({"subject_id": sub["id"], "name": sub["name"], "color": sub.get("color", "blue"), "minutes": round(mins, 1)})
+    return {
+        "tasks": {
+            "total": len(tasks),
+            "done": done_total,
+            "percent": round(done_total / len(tasks) * 100) if tasks else 0,
+        },
+        "per_subject": per_subject,
+        "quiz_history": list(reversed(data.get("quiz_history", [])))[:5],
+        "grades": grade_summary(data),
+        "planner": plan,
+        "daily_minutes": plan["daily_minutes"],
+        "study_today": round(study_today, 1),
+        "study_by_subject": sub_times,
+        "subject_prefs": data.get("subject_prefs", []),
+    }
+
+
+# ---------- daily subject plan (split minutes by importance) ----------
+
+def subject_plan_split(data, minutes):
+    """Split the minutes the student can study today across subjects by importance.
+
+    Rule: each ticked subject gets a share of the total proportional to its
+    importance (1-5). Shares are rounded to whole minutes, and any minutes
+    left over from rounding go to the most important subjects first.
+    """
+    subjects = data.get("subjects", [])
+    if not subjects:
+        return []
+    prefs = {p["subject_id"]: p for p in data.get("subject_prefs", [])}
+    rows = []
+    for s in subjects:
+        pref = prefs.get(s["id"])
+        if not pref:
+            continue
+        try:
+            imp = max(1, min(5, int(pref.get("importance", 1))))
+        except (TypeError, ValueError):
+            continue
+        if imp <= 0:
+            continue
+        pending = [t for t in data.get("tasks", []) if t.get("subject_id") == s["id"] and not t.get("done")]
+        rows.append({
+            "subject_id": s["id"],
+            "name": s["name"],
+            "color": s.get("color", "blue"),
+            "importance": imp,
+            "pending_tasks": len(pending),
+        })
+    if not rows:
+        return []
+    budget = max(0, int(minutes or 0))
+    total_weight = sum(r["importance"] for r in rows)
+    if total_weight <= 0 or budget <= 0:
+        return []
+    raw = [(budget * r["importance"]) / total_weight for r in rows]
+    shares = [int(x) for x in raw]
+    left = budget - sum(shares)
+    order = sorted(range(len(rows)), key=lambda i: (-rows[i]["importance"], -raw[i]))
+    i = 0
+    while left > 0:
+        shares[order[i % len(order)]] += 1
+        left -= 1
+        i += 1
+    plan = [{**r, "minutes": n} for r, n in zip(rows, shares) if n > 0]
+    plan.sort(key=lambda r: (-r["importance"], r["name"]))
+    return plan
+
+
+# ---------- pages ----------
+
+@app.get("/")
+def page_home():
+    return render_template("index.html")
+
+
+@app.get("/learning")
+def page_learning():
+    return render_template("learning.html")
+
+
+@app.get("/progress")
+def page_progress():
+    return render_template("progress.html")
+
+
+# ---------- API ----------
+
+@app.get("/api/overview")
+def api_overview():
+    return jsonify(overview_payload(load_data()))
+
+
+@app.get("/api/textbooks")
+def api_textbooks():
+    data = load_data()
+    return jsonify({"textbooks": list_textbooks(data), "subjects": [
+        {"id": s["id"], "name": s["name"]} for s in data.get("subjects", [])
+    ]})
+
+
+@app.post("/api/textbooks")
+def api_upload_textbook():
+    subject_name = (request.form.get("subject_name") or "").strip()
+    if not subject_name:
+        return _error("Give the subject a name.")
+    if len(subject_name) > 40:
+        return _error("Keep the subject name under 40 characters.")
+    file = request.files.get("file")
+    if file is None or file.filename == "":
+        return _error("Choose a PDF file of your book.")
+    if not file.filename.lower().endswith(".pdf"):
+        return _error("The book must be a PDF file.")
+    pdf_bytes = file.read()
+    data = load_data()
+    subject = next((s for s in data.get("subjects", [])
+                    if _subject_key(s["name"]) == _subject_key(subject_name)), None)
+    if subject is None:
+        subject = {"id": _new_id("s"), "name": subject_name[:40], "color": COLORS[len(data.get("subjects", [])) % len(COLORS)]}
+        data.setdefault("subjects", []).append(subject)
+    try:
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        page_count = doc.page_count
+        sample = "".join(doc[i].get_text() for i in range(min(5, page_count)))
+        doc.close()
+    except Exception:
+        return _error("Could not read that PDF. Is it a valid PDF file?")
+    if len(_clean_text(sample)) >= 200:
+        # a text-based PDF: read it right away
+        text = _clean_text("".join(_extract_pdf_text_from_bytes(pdf_bytes)))
+        if len(text) < 200:
+            return _error("That PDF has too little readable text. Try a different file.")
+        book = {
+            "id": _new_id("tb"),
+            "name": subject["name"],
+            "subject_id": subject["id"],
+            "pages": text.count("\n") + 1,
+            "added": date.today().isoformat(),
+            "status": "ready",
+        }
+        data.setdefault("textbooks", []).append(book)
+        save_data(data)
+        BOOKS_DIR.mkdir(parents=True, exist_ok=True)
+        _book_text_path(book["id"]).write_text(text, encoding="utf-8")
+        return jsonify({"book": {**book, "chars": len(text)}, "subject": subject}), 201
+    # a scanned book: OCR it in the background. With no text layer to inspect,
+    # read both Bengali and English — the combination also handles mixed text.
+    if not _ocr_available():
+        return _error("This book is scanned pictures and the OCR reader is not installed on this machine, so it cannot be read.")
+    lang = "ben+eng"
+    book = {
+        "id": _new_id("tb"),
+        "name": subject["name"],
+        "subject_id": subject["id"],
+        "pages": page_count,
+        "added": date.today().isoformat(),
+        "status": "reading",
+    }
+    data.setdefault("textbooks", []).append(book)
+    save_data(data)
+    BOOKS_DIR.mkdir(parents=True, exist_ok=True)
+    thread = threading.Thread(target=_ocr_book_task, args=(book["id"], pdf_bytes, lang), daemon=True)
+    thread.start()
+    return jsonify({"book": {**book, "chars": 0}, "subject": subject, "reading": True}), 201
+
+
+def _extract_pdf_text_from_bytes(pdf_bytes):
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    pages = []
+    for page in doc:
+        try:
+            pages.append(page.get_text())
+        except Exception:
+            pages.append("")
+    doc.close()
+    return pages
+
+
+@app.get("/api/textbooks/<book_id>/progress")
+def api_textbook_progress(book_id):
+    data = load_data()
+    book = next((b for b in data.get("textbooks", []) if b["id"] == book_id), None)
+    if not book:
+        return _error("Book not found.", 404)
+    progress = OCR_PROGRESS.get(book_id)
+    if book.get("status") == "reading" and progress and progress.get("ready"):
+        book["status"] = "ready"
+        save_data(data)
+    return jsonify(progress or {"done": 0, "total": book.get("pages", 0)})
+
+
+@app.delete("/api/textbooks/<book_id>")
+def api_delete_textbook(book_id):
+    data = load_data()
+    if not any(b["id"] == book_id for b in data.get("textbooks", [])):
+        return _error("Book not found.", 404)
+    data["textbooks"] = [b for b in data["textbooks"] if b["id"] != book_id]
+    save_data(data)
+    OCR_PROGRESS.pop(book_id, None)
+    path = _book_text_path(book_id)
+    if path.exists():
+        path.unlink()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/book-quiz/start")
+def api_book_quiz_start():
+    body = request.get_json(silent=True) or {}
+    result, err = start_book_quiz(body.get("book_id", ""), str(body.get("query", "")).strip())
+    if err:
+        return _error(err)
+    return jsonify(result)
+
+
+@app.post("/api/book-quiz/answer")
+def api_book_quiz_answer():
+    body = request.get_json(silent=True) or {}
+    result, err = answer_book_quiz(body.get("quiz_id", ""), body.get("question_id", ""), body.get("choice"))
+    if err:
+        return _error(err)
+    return jsonify(result)
+
+
+@app.post("/api/explain")
+def api_explain():
+    body = request.get_json(silent=True) or {}
+    data = load_data()
+    topic = str(body.get("topic", "")).strip()
+    if not topic:
+        return _error("Type the name of the topic you find hard.")
+    result = explain_like_kid(data, body.get("subject_id", ""), topic[:80], str(body.get("query", "")).strip()[:200])
+    return jsonify(result)
+
+
+@app.get("/api/ai-status")
+def api_ai_status():
+    return jsonify({"has_key": bool(_ai_api_key())})
+
+
+@app.post("/api/ai-key")
+def api_ai_key():
+    body = request.get_json(silent=True) or {}
+    key = str(body.get("key", "")).strip()
+    if not key:
+        return _error("Paste your free Google AI Studio key first.")
+    if len(key) > 200:
+        return _error("That key looks too long.")
+    _save_ai_key(key)
+    return jsonify({"ok": True, "has_key": True})
+
+
+@app.post("/api/subjects")
+def api_add_subject():
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name", "")).strip()
+    color = body.get("color", "blue")
+    if not name:
+        return _error("Give the subject a name.")
+    if len(name) > 40:
+        return _error("Keep the subject name under 40 characters.")
+    data = load_data()
+    if any(_subject_key(s["name"]) == _subject_key(name) for s in data["subjects"]):
+        return _error("You already have a subject called that.")
+    subject = {
+        "id": _new_id("s"),
+        "name": name,
+        "color": color if color in COLORS else "blue",
+    }
+    data["subjects"].append(subject)
+    save_data(data)
+    return jsonify({"subject": subject}), 201
+
+
+@app.delete("/api/subjects/<subject_id>")
+def api_delete_subject(subject_id):
+    data = load_data()
+    if not any(s["id"] == subject_id for s in data["subjects"]):
+        return _error("Subject not found.", 404)
+    data["subjects"] = [s for s in data["subjects"] if s["id"] != subject_id]
+    data["tasks"] = [t for t in data["tasks"] if t.get("subject_id") != subject_id]
+    data["notes"] = [n for n in data["notes"] if n.get("subject_id") != subject_id]
+    data["marks"] = [m for m in data["marks"] if m.get("subject_id") != subject_id]
+    save_data(data)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/tasks")
+def api_add_task():
+    body = request.get_json(silent=True) or {}
+    data = load_data()
+    title = str(body.get("title", "")).strip()
+    subject_id = body.get("subject_id", "")
+    task_type = body.get("type", "Homework")
+    priority = body.get("priority", "medium")
+    due = _parse_date(body.get("due"))
+    try:
+        minutes = int(body.get("minutes", 30))
+    except (TypeError, ValueError):
+        minutes = -1
+    if not title:
+        return _error("Give the task a title.")
+    if len(title) > 120:
+        return _error("Keep the title under 120 characters.")
+    if subject_id not in _subject_map(data):
+        return _error("Pick a subject for this task.")
+    if due is None:
+        return _error("Pick a due date.")
+    if minutes < 5 or minutes > 240:
+        return _error("Minutes should be between 5 and 240.")
+    task = {
+        "id": _new_id("t"),
+        "title": title,
+        "subject_id": subject_id,
+        "type": task_type if task_type in TASK_TYPES else "Homework",
+        "due": due.isoformat(),
+        "minutes": minutes,
+        "priority": priority if priority in PRIORITIES else "medium",
+        "done": False,
+    }
+    data["tasks"].append(task)
+    save_data(data)
+    return jsonify({"task": task}), 201
+
+
+@app.post("/api/tasks/<task_id>/toggle")
+def api_toggle_task(task_id):
+    data = load_data()
+    task = next((t for t in data["tasks"] if t["id"] == task_id), None)
+    if not task:
+        return _error("Task not found.", 404)
+    task["done"] = not task.get("done")
+    save_data(data)
+    return jsonify({"ok": True, "done": task["done"]})
+
+
+@app.delete("/api/tasks/<task_id>")
+def api_delete_task(task_id):
+    data = load_data()
+    if not any(t["id"] == task_id for t in data["tasks"]):
+        return _error("Task not found.", 404)
+    data["tasks"] = [t for t in data["tasks"] if t["id"] != task_id]
+    save_data(data)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/learning")
+def api_learning():
+    return jsonify(learning_payload(load_data()))
+
+
+@app.post("/api/notes")
+def api_add_note():
+    body = request.get_json(silent=True) or {}
+    data = load_data()
+    subject_id = body.get("subject_id", "")
+    title = str(body.get("title", "")).strip()
+    text = str(body.get("text", "")).strip()
+    if subject_id not in _subject_map(data):
+        return _error("Pick a subject for this note.")
+    if not title:
+        return _error("Give the note a title.")
+    if not text:
+        return _error("Write something in the note first.")
+    note = {"id": _new_id("n"), "subject_id": subject_id, "title": title[:100], "text": text[:3000], "cards": []}
+    data["notes"].append(note)
+    save_data(data)
+    return jsonify({"note": note}), 201
+
+
+@app.delete("/api/notes/<note_id>")
+def api_delete_note(note_id):
+    data = load_data()
+    if not any(n["id"] == note_id for n in data["notes"]):
+        return _error("Note not found.", 404)
+    data["notes"] = [n for n in data["notes"] if n["id"] != note_id]
+    save_data(data)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/quiz/start")
+def api_quiz_start():
+    body = request.get_json(silent=True) or {}
+    result, err = start_quiz(load_data(), body.get("subject_id", ""), body.get("topic", ""))
+    if err:
+        return _error(err)
+    return jsonify(result)
+
+
+@app.post("/api/quiz/answer")
+def api_quiz_answer():
+    body = request.get_json(silent=True) or {}
+    result, err = answer_quiz(load_data(), body.get("quiz_id", ""), body.get("choice"))
+    if err:
+        return _error(err)
+    return jsonify(result)
+
+
+@app.get("/api/progress")
+def api_progress():
+    data = load_data()
+    _prune_sessions(data)
+    save_data(data)
+    payload = progress_payload(data)
+    payload["timer"] = _timer_status(data)
+    payload["weak_topics"] = _weak_topics(data)
+    return jsonify(payload)
+
+
+@app.post("/api/planner")
+def api_planner():
+    body = request.get_json(silent=True) or {}
+    try:
+        minutes = int(body.get("daily_minutes"))
+    except (TypeError, ValueError):
+        return _error("Enter the number of minutes you can study each day.")
+    if minutes < 0 or minutes > 600:
+        return _error("Minutes should be between 0 and 600.")
+    data = load_data()
+    data["daily_minutes"] = minutes
+    save_data(data)
+    return jsonify({"planner": build_plan(data), "daily_minutes": minutes})
+
+
+@app.post("/api/subject-prefs")
+def api_subject_prefs():
+    body = request.get_json(silent=True) or {}
+    prefs = body.get("prefs")
+    if not isinstance(prefs, list):
+        return _error("Send the subject preferences as a list.")
+    data = load_data()
+    valid = {s["id"] for s in data.get("subjects", [])}
+    cleaned = []
+    for p in prefs:
+        if not isinstance(p, dict) or p.get("subject_id") not in valid:
+            continue
+        try:
+            importance = max(0, min(5, int(p.get("importance", 0))))
+        except (TypeError, ValueError):
+            importance = 0
+        cleaned.append({"subject_id": p["subject_id"], "importance": importance})
+    cleaned = [p for p in cleaned if p["importance"] > 0]
+    data["subject_prefs"] = cleaned
+    save_data(data)
+    return jsonify({"prefs": cleaned, "split": subject_plan_split(data, data.get("daily_minutes", 0))})
+
+
+@app.post("/api/subject-plan")
+def api_subject_plan():
+    body = request.get_json(silent=True) or {}
+    try:
+        minutes = int(body.get("minutes"))
+    except (TypeError, ValueError):
+        return _error("Enter the number of minutes you can study today.")
+    if minutes < 0 or minutes > 600:
+        return _error("Minutes should be between 0 and 600.")
+    data = load_data()
+    return jsonify({"split": subject_plan_split(data, minutes), "minutes": minutes})
+
+
+@app.post("/api/marks")
+def api_add_mark():
+    body = request.get_json(silent=True) or {}
+    data = load_data()
+    subject_id = body.get("subject_id", "")
+    name = str(body.get("name", "")).strip()
+    if subject_id not in _subject_map(data):
+        return _error("Pick a subject for this mark.")
+    if not name:
+        return _error("Give the assessment a name.")
+    try:
+        score = float(body.get("score"))
+        out_of = float(body.get("out_of"))
+    except (TypeError, ValueError):
+        return _error("Score and total must be numbers.")
+    if out_of <= 0 or out_of > 1000:
+        return _error("The total should be between 1 and 1000.")
+    if score < 0 or score > out_of:
+        return _error("The score should be between 0 and the total.")
+    raw_date = body.get("date")
+    mark_date = _parse_date(raw_date) if raw_date else date.today()
+    if mark_date is None:
+        return _error("That date is not valid.")
+    mark = {
+        "id": _new_id("m"),
+        "subject_id": subject_id,
+        "name": name[:80],
+        "score": round(score, 2),
+        "out_of": round(out_of, 2),
+        "date": mark_date.isoformat(),
+    }
+    data["marks"].append(mark)
+    save_data(data)
+    return jsonify({"mark": mark}), 201
+
+
+@app.delete("/api/marks/<mark_id>")
+def api_delete_mark(mark_id):
+    data = load_data()
+    if not any(m["id"] == mark_id for m in data["marks"]):
+        return _error("Mark not found.", 404)
+    data["marks"] = [m for m in data["marks"] if m["id"] != mark_id]
+    save_data(data)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/reset")
+def api_reset():
+    reset_data()
+    return jsonify({"ok": True})
+
+
+def _prune_sessions(data):
+    today = date.today().isoformat()
+    data["study_sessions"] = [s for s in data.get("study_sessions", []) if s.get("date") == today]
+
+
+def _weak_topics(data):
+    history = data.get("quiz_history", [])
+    if not history:
+        return []
+    by_topic = {}
+    for h in history:
+        key = f"{h.get('subject', '')}: {h.get('topic', '')}"
+        by_topic.setdefault(key, []).append(h["score"] / h["total"] if h["total"] else 0)
+    weak = []
+    for key, scores in by_topic.items():
+        avg = sum(scores) / len(scores)
+        if avg < 0.6:
+            weak.append({"topic": key, "avg_pct": round(avg * 100), "quizzes": len(scores)})
+    weak.sort(key=lambda w: w["avg_pct"])
+    return weak
+
+
+def _timer_status(data):
+    timer = ACTIVE_TIMER.get("study")
+    if not timer:
+        return {"running": False}
+    return {
+        "running": True,
+        "subject_id": timer["subject_id"],
+        "started_at": timer["started_at"],
+    }
+
+
+@app.get("/api/timer")
+def api_timer_status():
+    data = load_data()
+    return jsonify(_timer_status(data))
+
+
+@app.post("/api/timer/start")
+def api_timer_start():
+    body = request.get_json(silent=True) or {}
+    subject_id = body.get("subject_id", "")
+    data = load_data()
+    if not any(s["id"] == subject_id for s in data.get("subjects", [])):
+        return _error("Pick a subject first.")
+    _prune_sessions(data)
+    save_data(data)
+    ACTIVE_TIMER["study"] = {"subject_id": subject_id, "started_at": dt.now(timezone.utc).isoformat()}
+    return jsonify({"ok": True, **_timer_status(data)})
+
+
+@app.post("/api/timer/stop")
+def api_timer_stop():
+    timer = ACTIVE_TIMER.pop("study", None)
+    if not timer:
+        return _error("No timer is running.")
+    data = load_data()
+    start = dt.fromisoformat(timer["started_at"])
+    elapsed = (dt.now(timezone.utc) - start).total_seconds()
+    minutes = round(elapsed / 60, 1)
+    _prune_sessions(data)
+    sessions = data.setdefault("study_sessions", [])
+    sessions.append({
+        "subject_id": timer["subject_id"],
+        "minutes": minutes,
+        "date": date.today().isoformat(),
+        "started_at": timer["started_at"],
+    })
+    data["study_sessions"] = sessions[-100:]
+    save_data(data)
+    return jsonify({"ok": True, "minutes": minutes, **_timer_status(data)})
+
+
+@app.post("/api/name")
+def api_set_name():
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name", "")).strip()
+    if not name:
+        return _error("Enter a name.")
+    if len(name) > 40:
+        return _error("Keep it under 40 characters.")
+    data = load_data()
+    data["student_name"] = name
+    save_data(data)
+    return jsonify({"student_name": name})
+
+
+if __name__ == "__main__":
+    app.run(debug=True)

@@ -1,0 +1,157 @@
+
+{% extends "base.html" %}
+{% block title %}Study Space - My Learning{% endblock %}
+{% block page %}learning{% endblock %}
+{% block content %}
+
+<p class="intro">
+  Study with your textbooks, generate quizzes, save notes,
+  and get AI-powered explanations for difficult topics.
+</p>
+
+<!-- QUIZ MAKER: GENERATES QUESTIONS FROM UPLOADED BOOKS -->
+<section class="panel" id="book-quiz-panel">
+  <div class="panel-head">
+    <h2>AI Helper: Quiz Maker</h2>
+    <p>Generate quizzes directly from your uploaded textbooks.</p>
+  </div>
+
+  <div class="form-row">
+    <label>Book
+      <select id="bookquiz-book">
+        <option value="">Loading books...</option>
+      </select>
+    </label>
+
+    <label>What should the quiz be about?
+      <input
+        type="text"
+        id="bookquiz-query"
+        maxlength="120"
+        placeholder="e.g. photosynthesis, the causes of the war"
+      >
+    </label>
+  </div>
+
+  <p class="button-row">
+    <button type="button" id="bookquiz-start" class="btn">
+      Generate quiz
+    </button>
+  </p>
+
+  <div id="bookquiz-area" class="quiz-box" hidden></div>
+
+  <p class="ai-note">
+    The Quiz Maker creates questions from your uploaded book.
+    Its questions and answers may contain mistakes, so check them
+    against your textbook.
+  </p>
+
+  <details class="why">
+    <summary>How the Quiz Maker works</summary>
+    <ul>
+      <li>When you upload a PDF, its text is read page by page and saved.</li>
+      <li>You enter a topic, and the helper searches your book for relevant sentences.</li>
+      <li>It uses the matching text to create quiz questions.</li>
+      <li>If your book does not contain information about the topic,
+        it may not be able to generate questions.</li>
+    </ul>
+  </details>
+</section>
+
+<!-- GEMINI AI SIMPLE EXPLAINER -->
+<section class="panel" id="explain-panel">
+  <div class="panel-head">
+    <h2>AI Helper: Simple Explainer</h2>
+    <p>Struggling with a topic? Get a simple explanation.</p>
+  </div>
+
+  <div class="form-row">
+    <label>Subject
+      <select id="explain-subject"></select>
+    </label>
+
+    <label>Topic you find hard
+      <input
+        type="text"
+        id="explain-topic"
+        maxlength="80"
+        placeholder="e.g. fractions"
+      >
+    </label>
+  </div>
+
+  <p class="button-row">
+    <button type="button" id="explain-go" class="btn">
+      Explain it simply
+    </button>
+  </p>
+
+  <div id="explain-area" hidden></div>
+
+  <p class="ai-note">
+    Powered by Gemini AI. Explanations may contain mistakes,
+    so check important information with your textbook or teacher.
+  </p>
+
+  <details class="why">
+    <summary>How the Simple Explainer works</summary>
+    <ul>
+      <li>You select a subject and enter a difficult topic.</li>
+      <li>The helper can use relevant information from your uploaded
+        textbooks when available.</li>
+      <li>Gemini AI generates a simple explanation to help you understand it.</li>
+      <li>Always check important information against your learning materials.</li>
+    </ul>
+  </details>
+</section>
+
+<!-- MY NOTES -->
+<section class="panel" id="notes-panel">
+  <div class="panel-head">
+    <h2>My Notes</h2>
+
+    <label class="inline-label">Show
+      <select id="note-filter">
+        <option value="">All subjects</option>
+      </select>
+    </label>
+  </div>
+
+  <div id="note-list">
+    <p class="empty">Loading notes...</p>
+  </div>
+
+  <form id="note-form" class="form" autocomplete="off">
+    <h3>Add a note</h3>
+
+    <div class="form-row">
+      <label>Subject
+        <select name="subject_id" id="note-subject" required></select>
+      </label>
+
+      <label>Title
+        <input
+          type="text"
+          name="title"
+          maxlength="100"
+          placeholder="e.g. Fractions review"
+          required
+        >
+      </label>
+    </div>
+
+    <label>Notes
+      <textarea
+        name="text"
+        maxlength="3000"
+        placeholder="Write the key ideas from class here. You can use new lines."
+        required
+      ></textarea>
+    </label>
+
+    <button type="submit" class="btn">Save note</button>
+  </form>
+</section>
+
+{% endblock %}
