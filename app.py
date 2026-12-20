@@ -653,8 +653,8 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
         chunks = []
         failed_pages = []
         successful_pages = 0
-        groq_success = 0
         openrouter_success = 0
+        openrouter_blocked = False
 
         app.logger.info(
             "PDF UPLOAD: browser=%s, size=%s bytes, pages=%s",
@@ -685,12 +685,21 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
                     )
 
                 else:
-                    app.logger.info(
-                        "Page %s: using OpenRouter Vision",
-                        page_number
-                    )
+                    if openrouter_blocked:
+                        app.logger.warning(
+                            "Page %s: skipping OpenRouter Vision because "
+                            "a previous request received HTTP 402.",
+                            page_number
+                        )
+                        page_text = ""
 
-                    page_text = _openrouter_read_page_image(page).strip()
+                    else:
+                        app.logger.info(
+                            "Page %s: using OpenRouter Vision",
+                            page_number
+                        )
+
+                        page_text = _openrouter_read_page_image(page).strip()
 
                     if len(page_text) < 40:
                         raise RuntimeError(
@@ -716,11 +725,25 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
                     failed_pages.append(page_number)
 
             except Exception as exc:
-                app.logger.error(
-                    "Page %s failed with both extraction methods: %s",
-                    page_number,
-                    str(exc)[:300]
-                )
+                error_message = str(exc)
+
+                if (
+                    "OpenRouter vision error (402)" in error_message
+                    or "in_flight_budget_exhausted" in error_message
+                ):
+                    openrouter_blocked = True
+
+                    app.logger.error(
+                        "OpenRouter budget exhausted on page %s. "
+                        "Skipping further Vision requests for this PDF.",
+                        page_number
+                    )
+                else:
+                    app.logger.error(
+                        "Page %s extraction failed: %s",
+                        page_number,
+                        error_message[:300]
+                    )
 
                 chunks.append("")
                 failed_pages.append(page_number)
@@ -734,10 +757,9 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
 
         app.logger.info(
             "PDF EXTRACTION SUMMARY: total=%s, successful=%s, "
-            "Groq=%s, OpenRouter=%s, failed=%s, characters=%s",
+            "OpenRouter=%s, failed=%s, characters=%s",
             total,
             successful_pages,
-            groq_success,
             openrouter_success,
             len(failed_pages),
             len(extracted_text)
@@ -754,8 +776,7 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
                 "error": (
                     f"Textbook extraction incomplete. "
                     f"Successfully read {successful_pages} of {total} pages. "
-                    f"Groq read {groq_success} scanned pages; "
-                    f"OpenRouter read {openrouter_success}. "
+                    f"OpenRouter read {openrouter_success} scanned pages. "
                     f"Failed pages: {len(failed_pages)}."
                 )
             }
