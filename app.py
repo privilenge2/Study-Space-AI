@@ -740,9 +740,89 @@ def _groq_read_page_image(page):
             f"Groq API error ({exc.code}): {error_body[:500]}"
         )
 
+def _openrouter_read_page_image(page):
+    """Read a scanned PDF page using OpenRouter Vision."""
+
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    model = os.environ.get(
+        "OPENROUTER_MODEL",
+        "nvidia/nemotron-3.5-super-vl:free"
+    ).strip()
+
+    if not api_key:
+        raise RuntimeError("OPENROUTER_API_KEY is not configured.")
+
+    pix = page.get_pixmap(dpi=120, alpha=False)
+    image_bytes = pix.tobytes("png")
+    image_base64 = base64.b64encode(image_bytes).decode("utf-8")
+
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Extract all readable educational text from "
+                            "this textbook page. Preserve headings, "
+                            "paragraphs, equations, examples, and labels. "
+                            "Do not summarize or invent missing text. "
+                            "For diagrams, include visible labels and "
+                            "captions. Return only the extracted content."
+                        )
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/png;base64,{image_base64}"
+                        }
+                    }
+                ]
+            }
+        ],
+        "temperature": 0.1,
+        "max_tokens": 2000
+    }
+
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=90) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        content = result["choices"][0]["message"]["content"]
+
+        if isinstance(content, list):
+            content = "".join(
+                item.get("text", "")
+                for item in content
+                if isinstance(item, dict)
+            )
+
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("OpenRouter returned empty page text.")
+
+        return content.strip()
+
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"OpenRouter vision error ({exc.code}): {error_body[:400]}"
+        ) from None
+
 
 def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
-    """Extract PDF text using PyMuPDF and Groq Vision."""
+    """Extract PDF text using PyMuPDF, Groq Vision, and OpenRouter fallback."""
 
     doc = None
 
@@ -753,14 +833,18 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
         )
 
         total = doc.page_count
-        app.logger.info(
-        "PDF UPLOAD: browser=%s, size=%s bytes, pages=%s",
-        browser_id,
-        len(pdf_bytes),
-        total
-    )
         chunks = []
         failed_pages = []
+        successful_pages = 0
+        groq_success = 0
+        openrouter_success = 0
+
+        app.logger.info(
+            "PDF UPLOAD: browser=%s, size=%s bytes, pages=%s",
+            browser_id,
+            len(pdf_bytes),
+            total
+        )
 
         OCR_PROGRESS[(browser_id, book_id)] = {
             "done": 0,
@@ -770,39 +854,82 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
         for index in range(total):
             page = doc[index]
             page_number = index + 1
+            page_text = ""
 
             try:
-                # First extract normal selectable PDF text.
+                # First: extract selectable PDF text.
                 page_text = page.get_text("text").strip()
 
-                # Use Groq Vision if the page has little or no text.
-                app.logger.info(
-                "PDF PAGE %s: extracted text length=%s",
-                page_number,
-                len(page_text)
-            )
-                if len(page_text) < 40:
+                if len(page_text) >= 40:
                     app.logger.info(
-                        "Using Groq Vision for page %s of book %s",
+                        "Page %s: PyMuPDF extracted %s characters",
                         page_number,
-                        book_id
+                        len(page_text)
                     )
 
-                    page_text = _groq_read_page_image(page)
+                else:
+                    app.logger.info(
+                        "Page %s: trying Groq Vision",
+                        page_number
+                    )
 
-                if page_text:
+                    # Second: try Groq.
+                    try:
+                        page_text = _groq_read_page_image(page).strip()
+
+                        if len(page_text) < 40:
+                            raise RuntimeError(
+                                "Groq returned too little readable text."
+                            )
+
+                        groq_success += 1
+
+                        app.logger.info(
+                            "Page %s: Groq successfully extracted %s characters",
+                            page_number,
+                            len(page_text)
+                        )
+
+                    except Exception as groq_error:
+                        app.logger.warning(
+                            "Page %s: Groq failed: %s. Trying OpenRouter.",
+                            page_number,
+                            str(groq_error)[:250]
+                        )
+
+                        # Third: OpenRouter fallback.
+                        page_text = _openrouter_read_page_image(
+                            page
+                        ).strip()
+
+                        if len(page_text) < 40:
+                            raise RuntimeError(
+                                "OpenRouter returned too little readable text."
+                            )
+
+                        openrouter_success += 1
+
+                        app.logger.info(
+                            "Page %s: OpenRouter successfully extracted %s characters",
+                            page_number,
+                            len(page_text)
+                        )
+
+                if len(page_text) >= 40:
                     chunks.append(
                         f"[PAGE {page_number}]\n{page_text}"
                     )
+                    successful_pages += 1
+
                 else:
                     chunks.append("")
                     failed_pages.append(page_number)
 
-            except Exception:
-                app.logger.exception(
-                    "Page reading failed on page %s of book %s",
+            except Exception as exc:
+                app.logger.error(
+                    "Page %s failed with both extraction methods: %s",
                     page_number,
-                    book_id
+                    str(exc)[:300]
                 )
 
                 chunks.append("")
@@ -815,11 +942,31 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
 
         extracted_text = _clean_text("\n\n".join(chunks))
 
-        if len(extracted_text) < 200:
+        app.logger.info(
+            "PDF EXTRACTION SUMMARY: total=%s, successful=%s, "
+            "Groq=%s, OpenRouter=%s, failed=%s, characters=%s",
+            total,
+            successful_pages,
+            groq_success,
+            openrouter_success,
+            len(failed_pages),
+            len(extracted_text)
+        )
+
+        # Do not mark a badly incomplete textbook as ready.
+        minimum_pages = max(1, (total + 1) // 2)
+
+        if (
+            len(extracted_text) < 200
+            or successful_pages < minimum_pages
+        ):
             OCR_PROGRESS[(browser_id, book_id)] = {
                 "error": (
-                    "Could not extract enough readable text. "
-                    "Check the PDF or try another file."
+                    f"Textbook extraction incomplete. "
+                    f"Successfully read {successful_pages} of {total} pages. "
+                    f"Groq read {groq_success} scanned pages; "
+                    f"OpenRouter read {openrouter_success}. "
+                    f"Failed pages: {len(failed_pages)}."
                 )
             }
             return
@@ -833,7 +980,7 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
 
         if failed_pages:
             warnings.append(
-                f"Could not read pages: {failed_pages}"
+                f"Could not read {len(failed_pages)} pages: {failed_pages}"
             )
 
         OCR_PROGRESS[(browser_id, book_id)] = {
@@ -844,9 +991,7 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
         }
 
     except Exception as exc:
-        app.logger.exception(
-            "Groq scanned-book processing failed"
-        )
+        app.logger.exception("PDF processing failed")
 
         OCR_PROGRESS[(browser_id, book_id)] = {
             "error": f"Reading the book failed: {str(exc)[:250]}"
