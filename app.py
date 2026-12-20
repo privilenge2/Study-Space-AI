@@ -20,7 +20,18 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 
-TESSERACT_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+import shutil
+import platform
+
+if platform.system() == "Windows":
+    TESSERACT_EXE = Path(
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    )
+else:
+    TESSERACT_EXE = Path(
+        shutil.which("tesseract") or "/usr/bin/tesseract"
+    )
+
 pytesseract.pytesseract.tesseract_cmd = str(TESSERACT_EXE)
 
 load_dotenv(BASE_DIR / "api.env")
