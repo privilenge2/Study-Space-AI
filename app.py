@@ -2036,10 +2036,6 @@ def api_upload_textbook():
     # a scanned book: OCR it in the background. With no text layer to inspect,
     # read both Bengali and English — the combination also handles mixed text.
     # A scanned book: read its page images using Gemini Vision.
-    if not _ai_api_key():
-        return _error(
-            "Gemini is not configured. Set GEMINI_API_KEY on the server."
-        )
     book = {
         "id": _new_id("tb"),
         "name": subject["name"],
