@@ -686,7 +686,7 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
                     )
 
                     try:
-                        page_text = _tesseract_extract_page_text(page).strip()
+                        page_text = ""
                     except Exception:
                         app.logger.exception(
                             "Page %s: Tesseract OCR failed",
