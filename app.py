@@ -479,63 +479,74 @@ def _extract_pdf_text(file_storage):
     return "\n".join(_extract_pdf_text_from_bytes(file_storage.read()))
 
 
-def _gemini_extract_page_text(page):
-    """Send one scanned PDF page to Gemini and extract its readable text."""
+
+def _gemini_extract_pages_text(pages, first_page_number):
+    """Send up to 3 scanned PDF pages to Gemini in one request."""
     api_key = _ai_api_key()
     if not api_key:
         raise RuntimeError("Gemini API key is missing.")
 
-    # Render the PDF page as a PNG image.
-    pix = page.get_pixmap(dpi=150, alpha=False)
-    image_bytes = pix.tobytes("png")
-    image_data = base64.b64encode(image_bytes).decode("ascii")
+    parts = [{
+        "text": """
+You are a careful textbook transcription assistant.
 
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+Read all the attached scanned textbook pages.
+
+IMPORTANT RULES:
+- Process each page separately.
+- Clearly label the extracted text using [PAGE number].
+- Preserve the original wording as accurately as possible.
+- Include headings, paragraphs, definitions, examples, questions and captions.
+- Preserve mathematical formulas, equations, symbols, superscripts and subscripts.
+- Read both English and Bengali if either language appears.
+- Keep the original reading order on each page.
+- Use line breaks to separate headings and paragraphs.
+- Do not summarize, explain, translate or invent missing text.
+- If something is genuinely unreadable, write [unreadable].
+- For diagrams, graphs, charts and tables, briefly describe their
+  visible information and labels.
+- Never guess information that cannot be clearly seen.
+- If a visual cannot be understood, write [diagram unclear].
+
+Return only the extracted text, with each page clearly separated.
+"""
+    }]
+
+    for index, page in enumerate(pages):
+        page_number = first_page_number + index
+
+        pix = page.get_pixmap(dpi=150, alpha=False)
+        image_bytes = pix.tobytes("png")
+        image_data = base64.b64encode(image_bytes).decode("ascii")
+
+        parts.append({
+            "text": f"\n\nThe following image is PDF page {page_number}:\n"
+        })
+
+        parts.append({
+            "inline_data": {
+                "mime_type": "image/png",
+                "data": image_data,
+            }
+        })
+
+    model = os.environ.get(
+        "GEMINI_MODEL", "gemini-3.5-flash-lite"
+    ).strip()
+
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         + model
         + ":generateContent"
     )
 
-    prompt = """
-You are a careful textbook transcription assistant.
-
-Read this scanned textbook page and extract all readable text.
-
-Rules:
-- Preserve the original wording as accurately as possible.
-- Include headings, paragraphs, definitions, examples, questions and captions.
-- Preserve mathematical formulas, equations, symbols, superscripts and subscripts
-  as accurately as possible.
-- Read both English and Bengali if either language appears.
-- Keep the original reading order.
-- Use line breaks to separate headings and paragraphs.
-- Do not summarize, explain, translate or invent missing text.
-- If a word or section is genuinely unreadable, write [unreadable].
-- For diagrams, graphs, charts and tables, include a short description
-  of their visible information and labels.
-- Never guess information that cannot be clearly seen.
-- If a visual cannot be understood, write [diagram unclear].
-- Only describe information that is actually visible.
-
-Return only the extracted text.
-"""
-
     payload = {
         "contents": [{
-            "parts": [
-                {"text": prompt},
-                {
-                    "inline_data": {
-                        "mime_type": "image/png",
-                        "data": image_data,
-                    }
-                },
-            ]
+            "parts": parts
         }],
         "generationConfig": {
             "temperature": 0,
-            "maxOutputTokens": 8192,
+            "maxOutputTokens": 12288,
         },
     }
 
@@ -544,35 +555,55 @@ Return only the extracted text.
         data=json.dumps(payload).encode("utf-8"),
         method="POST",
     )
+
     req.add_header("Content-Type", "application/json")
     req.add_header("x-goog-api-key", api_key)
 
     try:
-        with urllib.request.urlopen(req, timeout=90) as response:
+        with urllib.request.urlopen(req, timeout=180) as response:
             result = json.loads(response.read())
+
     except urllib.error.HTTPError as exc:
         message = ""
         try:
-            message = json.loads(exc.read()).get("error", {}).get("message", "")
+            message = json.loads(exc.read()).get(
+                "error", {}
+            ).get("message", "")
         except Exception:
             pass
+
         raise RuntimeError(
             f"Gemini API error ({exc.code}): {message[:250]}"
         ) from None
 
     try:
-        parts = result["candidates"][0]["content"]["parts"]
+        response_parts = result["candidates"][0]["content"]["parts"]
+
         extracted = "\n".join(
-            part.get("text", "") for part in parts if part.get("text")
+            part.get("text", "")
+            for part in response_parts
+            if part.get("text")
         )
+
     except (KeyError, IndexError, TypeError):
-        raise RuntimeError("Gemini returned no readable text for this page.") from None
+        raise RuntimeError(
+            "Gemini returned no readable text."
+        ) from None
 
     return extracted.strip()
 
 
+def _gemini_extract_page_text(page, page_number):
+    """Fallback: read one page individually."""
+    return _gemini_extract_pages_text([page], page_number)
+
+
+
+
 def _gemini_read_book_task(book_id, pdf_bytes):
-    """Read a scanned book page by page using Gemini Vision."""
+    """Read a scanned book in batches of 3 pages using Gemini Vision."""
+    doc = None
+
     try:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         total = doc.page_count
@@ -585,25 +616,56 @@ def _gemini_read_book_task(book_id, pdf_bytes):
         chunks = []
         failed_pages = []
 
-        for index, page in enumerate(doc):
+        batch_size = 3
+
+        for start in range(0, total, batch_size):
+            end = min(start + batch_size, total)
+
+            pages = [
+                doc[index]
+                for index in range(start, end)
+            ]
+
             try:
-                page_text = _gemini_extract_page_text(page)
-                chunks.append(page_text)
-            except Exception as exc:
+                batch_text = _gemini_extract_pages_text(
+                    pages,
+                    start + 1,
+                )
+
+                chunks.append(batch_text)
+
+            except Exception:
                 app.logger.exception(
-                    "Gemini could not read PDF page %s of book %s",
-                    index + 1,
+                    "Gemini batch failed for pages %s-%s of book %s",
+                    start + 1,
+                    end,
                     book_id,
                 )
-                chunks.append("")
-                failed_pages.append(index + 1)
+
+                # Retry failed batches one page at a time.
+                for index, page in enumerate(pages):
+                    page_number = start + index + 1
+
+                    try:
+                        page_text = _gemini_extract_page_text(
+                            page,
+                            page_number,
+                        )
+                        chunks.append(page_text)
+
+                    except Exception:
+                        app.logger.exception(
+                            "Gemini could not read page %s of book %s",
+                            page_number,
+                            book_id,
+                        )
+                        chunks.append("")
+                        failed_pages.append(page_number)
 
             OCR_PROGRESS[book_id] = {
-                "done": index + 1,
+                "done": end,
                 "total": total,
             }
-
-        doc.close()
 
         extracted_text = _clean_text("\n\n".join(chunks))
 
@@ -617,6 +679,7 @@ def _gemini_read_book_task(book_id, pdf_bytes):
             return
 
         BOOKS_DIR.mkdir(parents=True, exist_ok=True)
+
         _book_text_path(book_id).write_text(
             extracted_text,
             encoding="utf-8",
@@ -633,10 +696,17 @@ def _gemini_read_book_task(book_id, pdf_bytes):
         }
 
     except Exception as exc:
-        app.logger.exception("Gemini scanned-book processing failed")
+        app.logger.exception(
+            "Gemini scanned-book processing failed"
+        )
+
         OCR_PROGRESS[book_id] = {
             "error": f"Reading the book failed: {str(exc)[:250]}"
         }
+
+    finally:
+        if doc is not None:
+            doc.close()
 
 
 def _ocr_page(page, lang, tmp_dir):
