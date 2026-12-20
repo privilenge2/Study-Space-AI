@@ -753,6 +753,12 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
         )
 
         total = doc.page_count
+        app.logger.info(
+        "PDF UPLOAD: browser=%s, size=%s bytes, pages=%s",
+        browser_id,
+        len(pdf_bytes),
+        total
+    )
         chunks = []
         failed_pages = []
 
@@ -770,6 +776,11 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
                 page_text = page.get_text("text").strip()
 
                 # Use Groq Vision if the page has little or no text.
+                app.logger.info(
+                "PDF PAGE %s: extracted text length=%s",
+                page_number,
+                len(page_text)
+            )
                 if len(page_text) < 40:
                     app.logger.info(
                         "Using Groq Vision for page %s of book %s",
