@@ -869,51 +869,24 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
 
                 else:
                     app.logger.info(
-                        "Page %s: trying Groq Vision",
+                        "Page %s: using OpenRouter Vision",
                         page_number
                     )
 
-                    # Second: try Groq.
-                    try:
-                        page_text = _groq_read_page_image(page).strip()
+                    page_text = _openrouter_read_page_image(page).strip()
 
-                        if len(page_text) < 40:
-                            raise RuntimeError(
-                                "Groq returned too little readable text."
-                            )
-
-                        groq_success += 1
-
-                        app.logger.info(
-                            "Page %s: Groq successfully extracted %s characters",
-                            page_number,
-                            len(page_text)
+                    if len(page_text) < 40:
+                        raise RuntimeError(
+                            "OpenRouter returned too little readable text."
                         )
 
-                    except Exception as groq_error:
-                        app.logger.warning(
-                            "Page %s: Groq failed: %s. Trying OpenRouter.",
-                            page_number,
-                            str(groq_error)[:250]
-                        )
+                    openrouter_success += 1
 
-                        # Third: OpenRouter fallback.
-                        page_text = _openrouter_read_page_image(
-                            page
-                        ).strip()
-
-                        if len(page_text) < 40:
-                            raise RuntimeError(
-                                "OpenRouter returned too little readable text."
-                            )
-
-                        openrouter_success += 1
-
-                        app.logger.info(
-                            "Page %s: OpenRouter successfully extracted %s characters",
-                            page_number,
-                            len(page_text)
-                        )
+                    app.logger.info(
+                        "Page %s: OpenRouter extracted %s characters",
+                        page_number,
+                        len(page_text)
+                    )
 
                 if len(page_text) >= 40:
                     chunks.append(
@@ -1178,6 +1151,7 @@ def _make_options(correct, distractor_pool):
         return None
     options = pool + [correct]
     return options
+
 
 
 def _generate_book_questions(text, query, count=6):
@@ -1471,7 +1445,7 @@ def _generate_gemini_book_questions(text, query):
 )
 
 
-    raw = _call_gemini(_ai_api_key(), prompt, max_output_tokens=2400)
+    raw = _call_ai(prompt, _ai_api_key(), max_output_tokens=2400)
     payload = _parse_gemini_json(raw)
     generated = payload.get("questions", [])
     print("\n--- GEMINI DEBUG ---")
@@ -1817,13 +1791,67 @@ def _call_openrouter(prompt, max_output_tokens=700):
         raise RuntimeError(
             "OpenRouter returned an empty or unexpected response."
         ) from None
+def _call_groq_text(prompt, max_output_tokens=700):
+    """Generate text using Groq."""
+
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    model = os.environ.get("GROQ_MODEL", "Qwen/Qwen3.8-27B").strip()
+
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY is not configured.")
+
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        "temperature": 0.4,
+        "max_tokens": max_output_tokens
+    }
+
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            body = json.loads(response.read().decode("utf-8"))
+
+        result = body["choices"][0]["message"]["content"]
+
+        if not result or not result.strip():
+            raise RuntimeError("Groq returned an empty response.")
+
+        return result.strip()
+
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"Groq text API error ({exc.code}): {error_body[:300]}"
+        ) from None
 
 def _call_gemini(api_key, prompt, max_output_tokens=700):
-    """Try Gemini first, then automatically fall back to OpenRouter."""
+    """Try Groq first, then Gemini, then OpenRouter."""
 
-    gemini_error = None
+    errors = []
 
-    # First attempt: Gemini
+    # First: Groq
+    try:
+        result = _call_groq_text(prompt, max_output_tokens)
+        app.logger.info("Groq text generation succeeded.")
+        return result
+
+    except Exception as exc:
+        errors.append(f"Groq: {str(exc)[:180]}")
+        app.logger.warning("Groq failed. Trying Gemini.")
+
+    # Second: Gemini
     if api_key:
         try:
             model = os.environ.get(
@@ -1857,35 +1885,97 @@ def _call_gemini(api_key, prompt, max_output_tokens=700):
             with urllib.request.urlopen(req, timeout=45) as resp:
                 body = json.loads(resp.read())
 
-            return body["candidates"][0]["content"]["parts"][0]["text"]
+            result = body["candidates"][0]["content"]["parts"][0]["text"]
+
+            app.logger.info("Gemini fallback succeeded.")
+            return result
 
         except Exception as exc:
-            gemini_error = str(exc)
-            app.logger.warning(
-                "Gemini failed. Trying OpenRouter: %s",
-                gemini_error[:250]
-            )
+            errors.append(f"Gemini: {str(exc)[:180]}")
+            app.logger.warning("Gemini failed. Trying OpenRouter.")
 
     else:
-        gemini_error = "Gemini API key is missing."
+        errors.append("Gemini: API key missing.")
 
-    # Second attempt: OpenRouter
+    # Third: OpenRouter
     try:
         result = _call_openrouter(prompt, max_output_tokens)
-
         app.logger.info("OpenRouter fallback succeeded.")
-
         return result
 
-    except Exception as openrouter_error:
-        app.logger.exception("OpenRouter fallback failed.")
+    except Exception as exc:
+        errors.append(f"OpenRouter: {str(exc)[:180]}")
 
-        raise RuntimeError(
-            "Both AI providers failed. "
-            f"Gemini: {gemini_error[:180]} | "
-            f"OpenRouter: {str(openrouter_error)[:180]}"
-        ) from None
+    raise RuntimeError(
+        "All AI providers failed. " + " | ".join(errors)
+    )
 
+def _call_ai(prompt, gemini_api_key=None, max_output_tokens=700):
+    """Try Groq first, then Gemini, then OpenRouter."""
+
+    errors = []
+
+    # 1. Groq
+    try:
+        result = _call_groq_text(prompt, max_output_tokens)
+        app.logger.info("Groq text generation succeeded.")
+        return result
+    except Exception as exc:
+        errors.append(f"Groq: {str(exc)[:180]}")
+        app.logger.warning("Groq failed: %s", str(exc)[:200])
+
+    # 2. Gemini
+    try:
+        if not gemini_api_key:
+            raise RuntimeError("Gemini API key is missing.")
+
+        model = os.environ.get(
+            "GEMINI_MODEL", "gemini-2.5-flash"
+        ).strip()
+
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            + model + ":generateContent"
+        )
+
+        payload = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.4,
+                "maxOutputTokens": max_output_tokens
+            }
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            method="POST"
+        )
+        req.add_header("Content-Type", "application/json")
+        req.add_header("x-goog-api-key", gemini_api_key)
+
+        with urllib.request.urlopen(req, timeout=45) as response:
+            body = json.loads(response.read().decode("utf-8"))
+
+        result = body["candidates"][0]["content"]["parts"][0]["text"]
+        app.logger.info("Gemini fallback succeeded.")
+        return result.strip()
+
+    except Exception as exc:
+        errors.append(f"Gemini: {str(exc)[:180]}")
+        app.logger.warning("Gemini failed: %s", str(exc)[:200])
+
+    # 3. OpenRouter
+    try:
+        result = _call_openrouter(prompt, max_output_tokens)
+        app.logger.info("OpenRouter fallback succeeded.")
+        return result
+
+    except Exception as exc:
+        errors.append(f"OpenRouter: {str(exc)[:180]}")
+        app.logger.exception("OpenRouter failed.")
+
+    raise RuntimeError("All AI providers failed. " + " | ".join(errors))
 
 def _ai_explain(api_key, subject_name, topic, extract):
     """Ask Gemini for a simple explanation, using textbook excerpts when found."""
@@ -1919,7 +2009,7 @@ def _ai_explain(api_key, subject_name, topic, extract):
         "4. End with one quick question the student can use to check understanding.\n"
         "Keep the whole answer under 180 words. Do not invent textbook citations."
     )
-    return _call_gemini(api_key, prompt)
+    return _call_ai(prompt, api_key)
 
 
 def explain_like_kid(data, subject_id, topic, query):
