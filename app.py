@@ -636,29 +636,26 @@ def _openrouter_read_page_image(page):
         ) from None
 
 
+
 def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
-    """Extract PDF text using PyMuPDF, Groq Vision, and OpenRouter fallback."""
+    """Extract PDF text using PyMuPDF, local Tesseract OCR, and OpenRouter."""
 
     doc = None
 
     try:
-        doc = pymupdf.open(
-            stream=pdf_bytes,
-            filetype="pdf"
-        )
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
 
         total = doc.page_count
         chunks = []
         failed_pages = []
         successful_pages = 0
+        tesseract_success = 0
         openrouter_success = 0
         openrouter_blocked = False
 
         app.logger.info(
             "PDF UPLOAD: browser=%s, size=%s bytes, pages=%s",
-            browser_id,
-            len(pdf_bytes),
-            total
+            browser_id, len(pdf_bytes), total
         )
 
         OCR_PROGRESS[(browser_id, book_id)] = {
@@ -672,77 +669,99 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
             page_text = ""
 
             try:
-                # First: extract selectable PDF text.
+                # 1. Try selectable PDF text.
                 page_text = page.get_text("text").strip()
 
                 if len(page_text) >= 40:
                     app.logger.info(
                         "Page %s: PyMuPDF extracted %s characters",
-                        page_number,
-                        len(page_text)
+                        page_number, len(page_text)
                     )
 
                 else:
-                    if openrouter_blocked:
-                        app.logger.warning(
-                            "Page %s: skipping OpenRouter Vision because "
-                            "a previous request received HTTP 402.",
+                    # 2. Try local Tesseract OCR.
+                    app.logger.info(
+                        "Page %s: trying local Tesseract OCR",
+                        page_number
+                    )
+
+                    try:
+                        page_text = _tesseract_extract_page_text(page).strip()
+                    except Exception:
+                        app.logger.exception(
+                            "Page %s: Tesseract OCR failed",
                             page_number
                         )
                         page_text = ""
 
-                    else:
+                    if len(page_text) >= 40:
+                        tesseract_success += 1
                         app.logger.info(
-                            "Page %s: using OpenRouter Vision",
-                            page_number
+                            "Page %s: Tesseract extracted %s characters",
+                            page_number, len(page_text)
                         )
 
-                        page_text = _openrouter_read_page_image(page).strip()
+                    else:
+                        # 3. Use OpenRouter only if local OCR fails.
+                        if openrouter_blocked:
+                            app.logger.warning(
+                                "Page %s: OpenRouter skipped after previous 402",
+                                page_number
+                            )
+                        else:
+                            try:
+                                app.logger.info(
+                                    "Page %s: falling back to OpenRouter Vision",
+                                    page_number
+                                )
 
-                    if len(page_text) < 40:
-                        raise RuntimeError(
-                            "OpenRouter returned too little readable text."
-                        )
+                                page_text = _openrouter_read_page_image(
+                                    page
+                                ).strip()
 
-                    openrouter_success += 1
+                                if len(page_text) >= 40:
+                                    openrouter_success += 1
 
-                    app.logger.info(
-                        "Page %s: OpenRouter extracted %s characters",
-                        page_number,
-                        len(page_text)
-                    )
+                            except RuntimeError as exc:
+                                error_message = str(exc)
 
+                                if (
+                                    "402" in error_message
+                                    or "in_flight_budget_exhausted"
+                                    in error_message
+                                ):
+                                    openrouter_blocked = True
+
+                                    app.logger.error(
+                                        "OpenRouter budget exhausted on "
+                                        "page %s. Disabling Vision for "
+                                        "remaining pages.",
+                                        page_number
+                                    )
+                                else:
+                                    app.logger.warning(
+                                        "Page %s: OpenRouter failed: %s",
+                                        page_number,
+                                        error_message[:300]
+                                    )
+
+                                page_text = ""
+
+                # Save successful page text.
                 if len(page_text) >= 40:
                     chunks.append(
                         f"[PAGE {page_number}]\n{page_text}"
                     )
                     successful_pages += 1
-
                 else:
                     chunks.append("")
                     failed_pages.append(page_number)
 
-            except Exception as exc:
-                error_message = str(exc)
-
-                if (
-                    "OpenRouter vision error (402)" in error_message
-                    or "in_flight_budget_exhausted" in error_message
-                ):
-                    openrouter_blocked = True
-
-                    app.logger.error(
-                        "OpenRouter budget exhausted on page %s. "
-                        "Skipping further Vision requests for this PDF.",
-                        page_number
-                    )
-                else:
-                    app.logger.error(
-                        "Page %s extraction failed: %s",
-                        page_number,
-                        error_message[:300]
-                    )
-
+            except Exception:
+                app.logger.exception(
+                    "Unexpected extraction failure on page %s",
+                    page_number
+                )
                 chunks.append("")
                 failed_pages.append(page_number)
 
@@ -754,16 +773,16 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
         extracted_text = _clean_text("\n\n".join(chunks))
 
         app.logger.info(
-            "PDF EXTRACTION SUMMARY: total=%s, successful=%s, "
-            "OpenRouter=%s, failed=%s, characters=%s",
+            "PDF SUMMARY: total=%s, successful=%s, "
+            "Tesseract=%s, OpenRouter=%s, failed=%s, characters=%s",
             total,
             successful_pages,
+            tesseract_success,
             openrouter_success,
             len(failed_pages),
             len(extracted_text)
         )
 
-        # Do not mark a badly incomplete textbook as ready.
         minimum_pages = max(1, (total + 1) // 2)
 
         if (
@@ -774,7 +793,8 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
                 "error": (
                     f"Textbook extraction incomplete. "
                     f"Successfully read {successful_pages} of {total} pages. "
-                    f"OpenRouter read {openrouter_success} scanned pages. "
+                    f"Tesseract read {tesseract_success} scanned pages; "
+                    f"OpenRouter read {openrouter_success}. "
                     f"Failed pages: {len(failed_pages)}."
                 )
             }
@@ -809,6 +829,7 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
     finally:
         if doc is not None:
             doc.close()
+
 
 
 def _ocr_page(page, lang, tmp_dir):
