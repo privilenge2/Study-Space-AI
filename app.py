@@ -9,6 +9,8 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import date, datetime as dt, timedelta, timezone
+import shutil
+import platform
 from pathlib import Path
 
 import pytesseract
@@ -20,12 +22,6 @@ from dotenv import load_dotenv
 
 
 BASE_DIR = Path(__file__).resolve().parent
-
-import shutil
-import platform
-
-import shutil
-import platform
 
 if platform.system() == "Windows":
     TESSERACT_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
