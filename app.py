@@ -673,11 +673,76 @@ def _tesseract_extract_page_text(page):
 
     return extracted.strip()
 
+def _groq_read_page_image(page):
+    """Send a PDF page image to Groq Vision and return its text."""
 
+    pix = page.get_pixmap(dpi=120, alpha=False)
+    image_bytes = pix.tobytes("png")
+
+    image_base64 = base64.b64encode(image_bytes).decode("utf-8")
+
+    api_key = os.environ.get("GROQ_API_KEY")
+    model = os.environ.get("GROQ_MODEL", "Qwen/Qwen3.8-27B")
+
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY is not configured.")
+
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Extract all readable educational text from "
+                            "this textbook page. Preserve headings, "
+                            "paragraphs, equations, and important labels. "
+                            "Do not summarize. If there are diagrams, "
+                            "include their visible labels and captions."
+                        )
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": (
+                                f"data:image/png;base64,{image_base64}"
+                            )
+                        }
+                    }
+                ]
+            }
+        ],
+        "temperature": 0.1,
+        "max_tokens": 2000
+    }
+
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=90) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        return result["choices"][0]["message"]["content"].strip()
+
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"Groq API error ({exc.code}): {error_body[:500]}"
+        )
 
 
 def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
-    """Read scanned textbooks locally using Tesseract OCR."""
+    """Extract PDF text using PyMuPDF and Groq Vision."""
 
     doc = None
 
@@ -691,9 +756,6 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
         chunks = []
         failed_pages = []
 
-        languages = pytesseract.get_languages(config="")
-        bengali_available = "ben" in languages
-
         OCR_PROGRESS[(browser_id, book_id)] = {
             "done": 0,
             "total": total,
@@ -704,13 +766,18 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
             page_number = index + 1
 
             try:
-                # First try normal PDF text extraction.
+                # First extract normal selectable PDF text.
                 page_text = page.get_text("text").strip()
 
-                # If the page has little selectable text,
-                # use Tesseract to read its scanned image.
-                if not page_text.strip():
-                    page_text = _tesseract_extract_page_text(page)
+                # Use Groq Vision if the page has little or no text.
+                if len(page_text) < 40:
+                    app.logger.info(
+                        "Using Groq Vision for page %s of book %s",
+                        page_number,
+                        book_id
+                    )
+
+                    page_text = _groq_read_page_image(page)
 
                 if page_text:
                     chunks.append(
@@ -722,7 +789,7 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
 
             except Exception:
                 app.logger.exception(
-                    "OCR failed on page %s of book %s",
+                    "Page reading failed on page %s of book %s",
                     page_number,
                     book_id
                 )
@@ -740,8 +807,8 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
         if len(extracted_text) < 200:
             OCR_PROGRESS[(browser_id, book_id)] = {
                 "error": (
-                    "Tesseract could not extract enough readable text. "
-                    "Check the PDF quality and language data."
+                    "Could not extract enough readable text. "
+                    "Check the PDF or try another file."
                 )
             }
             return
@@ -758,12 +825,6 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
                 f"Could not read pages: {failed_pages}"
             )
 
-        if not bengali_available:
-            warnings.append(
-                "Bengali language data is not installed. "
-                "Only English OCR was used."
-            )
-
         OCR_PROGRESS[(browser_id, book_id)] = {
             "done": total,
             "total": total,
@@ -773,7 +834,7 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
 
     except Exception as exc:
         app.logger.exception(
-            "Tesseract scanned-book processing failed"
+            "Groq scanned-book processing failed"
         )
 
         OCR_PROGRESS[(browser_id, book_id)] = {
