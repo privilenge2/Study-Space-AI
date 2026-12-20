@@ -532,124 +532,6 @@ def _extract_pdf_text(file_storage):
 
 
 
-def _gemini_extract_pages_text(pages, first_page_number):
-    """Send up to 3 scanned PDF pages to Gemini in one request."""
-    api_key = _ai_api_key()
-    if not api_key:
-        raise RuntimeError("Gemini API key is missing.")
-
-    parts = [{
-        "text": """
-You are a careful textbook transcription assistant.
-
-Read all the attached scanned textbook pages.
-
-IMPORTANT RULES:
-- Process each page separately.
-- Clearly label the extracted text using [PAGE number].
-- Preserve the original wording as accurately as possible.
-- Include headings, paragraphs, definitions, examples, questions and captions.
-- Preserve mathematical formulas, equations, symbols, superscripts and subscripts.
-- Read both English and Bengali if either language appears.
-- Keep the original reading order on each page.
-- Use line breaks to separate headings and paragraphs.
-- Do not summarize, explain, translate or invent missing text.
-- If something is genuinely unreadable, write [unreadable].
-- For diagrams, graphs, charts and tables, briefly describe their
-  visible information and labels.
-- Never guess information that cannot be clearly seen.
-- If a visual cannot be understood, write [diagram unclear].
-
-Return only the extracted text, with each page clearly separated.
-"""
-    }]
-
-    for index, page in enumerate(pages):
-        page_number = first_page_number + index
-
-        pix = page.get_pixmap(dpi=150, alpha=False)
-        image_bytes = pix.tobytes("png")
-        image_data = base64.b64encode(image_bytes).decode("ascii")
-
-        parts.append({
-            "text": f"\n\nThe following image is PDF page {page_number}:\n"
-        })
-
-        parts.append({
-            "inline_data": {
-                "mime_type": "image/png",
-                "data": image_data,
-            }
-        })
-
-    model = os.environ.get(
-        "GEMINI_MODEL", "gemini-3.5-flash-lite"
-    ).strip()
-
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        + model
-        + ":generateContent"
-    )
-
-    payload = {
-        "contents": [{
-            "parts": parts
-        }],
-        "generationConfig": {
-            "temperature": 0,
-            "maxOutputTokens": 12288,
-        },
-    }
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-    )
-
-    req.add_header("Content-Type", "application/json")
-    req.add_header("x-goog-api-key", api_key)
-
-    try:
-        with urllib.request.urlopen(req, timeout=180) as response:
-            result = json.loads(response.read())
-
-    except urllib.error.HTTPError as exc:
-        message = ""
-        try:
-            message = json.loads(exc.read()).get(
-                "error", {}
-            ).get("message", "")
-        except Exception:
-            pass
-
-        raise RuntimeError(
-            f"Gemini API error ({exc.code}): {message[:250]}"
-        ) from None
-
-    try:
-        response_parts = result["candidates"][0]["content"]["parts"]
-
-        extracted = "\n".join(
-            part.get("text", "")
-            for part in response_parts
-            if part.get("text")
-        )
-
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError(
-            "Gemini returned no readable text."
-        ) from None
-
-    return extracted.strip()
-
-
-def _gemini_extract_page_text(page, page_number):
-    """Fallback: read one page individually."""
-    return _gemini_extract_pages_text([page], page_number)
-
-
 def _tesseract_extract_page_text(page):
     """Extract text from one PDF page using local Tesseract OCR."""
 
@@ -673,72 +555,7 @@ def _tesseract_extract_page_text(page):
 
     return extracted.strip()
 
-def _groq_read_page_image(page):
-    """Send a PDF page image to Groq Vision and return its text."""
 
-    pix = page.get_pixmap(dpi=120, alpha=False)
-    image_bytes = pix.tobytes("png")
-
-    image_base64 = base64.b64encode(image_bytes).decode("utf-8")
-
-    api_key = os.environ.get("GROQ_API_KEY")
-    model = os.environ.get("GROQ_MODEL", "Qwen/Qwen3.8-27B")
-
-    if not api_key:
-        raise RuntimeError("GROQ_API_KEY is not configured.")
-
-    payload = {
-        "model": model,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "Extract all readable educational text from "
-                            "this textbook page. Preserve headings, "
-                            "paragraphs, equations, and important labels. "
-                            "Do not summarize. If there are diagrams, "
-                            "include their visible labels and captions."
-                        )
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": (
-                                f"data:image/png;base64,{image_base64}"
-                            )
-                        }
-                    }
-                ]
-            }
-        ],
-        "temperature": 0.1,
-        "max_tokens": 2000
-    }
-
-    req = urllib.request.Request(
-        "https://api.groq.com/openai/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
-        method="POST"
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=90) as response:
-            result = json.loads(response.read().decode("utf-8"))
-
-        return result["choices"][0]["message"]["content"].strip()
-
-    except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(
-            f"Groq API error ({exc.code}): {error_body[:500]}"
-        )
 
 def _openrouter_read_page_image(page):
     """Read a scanned PDF page using OpenRouter Vision."""
@@ -746,7 +563,7 @@ def _openrouter_read_page_image(page):
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     model = os.environ.get(
         "OPENROUTER_MODEL",
-        "nvidia/nemotron-3.5-super-vl:free"
+        "deepseek/deepseek-v4.1-flash"
     ).strip()
 
     if not api_key:
@@ -1733,9 +1550,6 @@ def _pick_analogy(topic_words):
     return None
 
 
-def _ai_api_key():
-    """Read the Gemini key from the server environment; never from the browser."""
-    return os.environ.get("GEMINI_API_KEY", "").strip()
 
 def _call_openrouter(prompt, max_output_tokens=700):
     """Call OpenRouter using the server-side API key."""
@@ -1746,7 +1560,7 @@ def _call_openrouter(prompt, max_output_tokens=700):
 
     model = os.environ.get(
         "OPENROUTER_MODEL",
-        "nvidia/nemotron-3.5-super-vl:free"
+        "deepseek/deepseek-v4.1-flash"
     ).strip()
 
     url = "https://openrouter.ai/api/v1/chat/completions"
@@ -1804,194 +1618,12 @@ def _call_openrouter(prompt, max_output_tokens=700):
         raise RuntimeError(
             "OpenRouter returned an empty or unexpected response."
         ) from None
-def _call_groq_text(prompt, max_output_tokens=700):
-    """Generate text using Groq."""
 
-    api_key = os.environ.get("GROQ_API_KEY", "").strip()
-    model = os.environ.get("GROQ_MODEL", "Qwen/Qwen3.8-27B").strip()
 
-    if not api_key:
-        raise RuntimeError("GROQ_API_KEY is not configured.")
 
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "user", "content": prompt}
-        ],
-        "temperature": 0.4,
-        "max_tokens": max_output_tokens
-    }
 
-    req = urllib.request.Request(
-        "https://api.groq.com/openai/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
-        method="POST"
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=60) as response:
-            body = json.loads(response.read().decode("utf-8"))
-
-        result = body["choices"][0]["message"]["content"]
-
-        if not result or not result.strip():
-            raise RuntimeError("Groq returned an empty response.")
-
-        return result.strip()
-
-    except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(
-            f"Groq text API error ({exc.code}): {error_body[:300]}"
-        ) from None
-
-def _call_gemini(api_key, prompt, max_output_tokens=700):
-    """Try Groq first, then Gemini, then OpenRouter."""
-
-    errors = []
-
-    # First: Groq
-    try:
-        result = _call_groq_text(prompt, max_output_tokens)
-        app.logger.info("Groq text generation succeeded.")
-        return result
-
-    except Exception as exc:
-        errors.append(f"Groq: {str(exc)[:180]}")
-        app.logger.warning("Groq failed. Trying Gemini.")
-
-    # Second: Gemini
-    if api_key:
-        try:
-            model = os.environ.get(
-                "GEMINI_MODEL",
-                "gemini-2.5-flash"
-            ).strip()
-
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                + model
-                + ":generateContent"
-            )
-
-            payload = json.dumps({
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.4,
-                    "maxOutputTokens": max_output_tokens
-                },
-            }).encode("utf-8")
-
-            req = urllib.request.Request(
-                url,
-                data=payload,
-                method="POST"
-            )
-
-            req.add_header("Content-Type", "application/json")
-            req.add_header("x-goog-api-key", api_key)
-
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                body = json.loads(resp.read())
-
-            result = body["candidates"][0]["content"]["parts"][0]["text"]
-
-            app.logger.info("Gemini fallback succeeded.")
-            return result
-
-        except Exception as exc:
-            errors.append(f"Gemini: {str(exc)[:180]}")
-            app.logger.warning("Gemini failed. Trying OpenRouter.")
-
-    else:
-        errors.append("Gemini: API key missing.")
-
-    # Third: OpenRouter
-    try:
-        result = _call_openrouter(prompt, max_output_tokens)
-        app.logger.info("OpenRouter fallback succeeded.")
-        return result
-
-    except Exception as exc:
-        errors.append(f"OpenRouter: {str(exc)[:180]}")
-
-    raise RuntimeError(
-        "All AI providers failed. " + " | ".join(errors)
-    )
-
-def _call_ai(prompt, gemini_api_key=None, max_output_tokens=700):
-    """Try Groq first, then Gemini, then OpenRouter."""
-
-    errors = []
-
-    # 1. Groq
-    try:
-        result = _call_groq_text(prompt, max_output_tokens)
-        app.logger.info("Groq text generation succeeded.")
-        return result
-    except Exception as exc:
-        errors.append(f"Groq: {str(exc)[:180]}")
-        app.logger.warning("Groq failed: %s", str(exc)[:200])
-
-    # 2. Gemini
-    try:
-        if not gemini_api_key:
-            raise RuntimeError("Gemini API key is missing.")
-
-        model = os.environ.get(
-            "GEMINI_MODEL", "gemini-2.5-flash"
-        ).strip()
-
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            + model + ":generateContent"
-        )
-
-        payload = json.dumps({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.4,
-                "maxOutputTokens": max_output_tokens
-            }
-        }).encode("utf-8")
-
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            method="POST"
-        )
-        req.add_header("Content-Type", "application/json")
-        req.add_header("x-goog-api-key", gemini_api_key)
-
-        with urllib.request.urlopen(req, timeout=45) as response:
-            body = json.loads(response.read().decode("utf-8"))
-
-        result = body["candidates"][0]["content"]["parts"][0]["text"]
-        app.logger.info("Gemini fallback succeeded.")
-        return result.strip()
-
-    except Exception as exc:
-        errors.append(f"Gemini: {str(exc)[:180]}")
-        app.logger.warning("Gemini failed: %s", str(exc)[:200])
-
-    # 3. OpenRouter
-    try:
-        result = _call_openrouter(prompt, max_output_tokens)
-        app.logger.info("OpenRouter fallback succeeded.")
-        return result
-
-    except Exception as exc:
-        errors.append(f"OpenRouter: {str(exc)[:180]}")
-        app.logger.exception("OpenRouter failed.")
-
-    raise RuntimeError("All AI providers failed. " + " | ".join(errors))
-
-def _ai_explain(api_key, subject_name, topic, extract):
-    """Ask Gemini for a simple explanation, using textbook excerpts when found."""
+def _ai_explain(subject_name, topic, extract):
+    """Ask OpenRouter for a simple explanation using textbook excerpts when found."""
     book_context = "\n\n".join(extract)[:6000].strip()
 
     if book_context:
@@ -2022,79 +1654,132 @@ def _ai_explain(api_key, subject_name, topic, extract):
         "4. End with one quick question the student can use to check understanding.\n"
         "Keep the whole answer under 180 words. Do not invent textbook citations."
     )
-    return _call_ai(prompt, api_key)
+
+    return _call_openrouter(prompt)
 
 
 def explain_like_kid(data, subject_id, topic, query):
-    """Explain a topic with Gemini when configured; otherwise use the offline helper."""
+    """Explain a topic using OpenRouter or the offline textbook helper."""
     subject = _subject_map(data).get(subject_id)
     subject_name = subject["name"] if subject else "your subject"
+
     search_text = (topic + " " + query).strip()
     topic_words = _content_words(search_text)
     book_lines = []
     used_books = []
 
+    # Search uploaded textbooks for relevant passages.
     for book in data.get("textbooks", []):
         text = _load_book_text(book["id"])
         if not text:
             continue
+
         lines = _scan_book(text, search_text)
+
         if lines:
             used_books.append(book["name"])
+
         book_lines.extend(lines[:4])
 
-    # Gemini can explain a topic even when the student has not uploaded a book.
-    # Matching textbook passages, when available, are supplied as context.
-    api_key = _ai_api_key()
-    if api_key:
-        try:
-            reply = _ai_explain(api_key, subject_name, topic, book_lines)
-            return {
-                "subject": subject_name,
-                "topic": topic,
-                "ai": True,
-                "provider": "Gemini",
-                "steps": [{"kind": "ai", "text": reply}],
-                "used_books": used_books,
-                "note": (
-                    "Generated with Gemini AI. "
-                    + (f"Textbook context: {', '.join(used_books)}. " if used_books else
-                       "No matching uploaded textbook was found, so this uses general educational knowledge. ")
-                    + "Check important facts with your textbook or teacher."
-                ),
-            }
-        except Exception:
-            app.logger.exception("Gemini Simple Explainer request failed")
-            fallback_note = (
-                "Gemini could not be reached, so the offline textbook helper is being used instead."
-            )
-    else:
+    # Try OpenRouter first.
+    try:
+        reply = _ai_explain(subject_name, topic, book_lines)
+
+        return {
+            "subject": subject_name,
+            "topic": topic,
+            "ai": True,
+            "provider": "OpenRouter",
+            "steps": [{"kind": "ai", "text": reply}],
+            "used_books": used_books,
+            "note": (
+                "Generated with OpenRouter AI. "
+                + (
+                    f"Textbook context: {', '.join(used_books)}. "
+                    if used_books
+                    else "No matching uploaded textbook was found, so this uses general educational knowledge. "
+                )
+                + "Check important facts with your textbook or teacher."
+            ),
+        }
+
+    except Exception:
+        app.logger.exception("OpenRouter Simple Explainer request failed")
+
         fallback_note = (
-            "Gemini is not configured on the server. The offline textbook helper is being used."
+            "OpenRouter could not be reached, so the offline textbook helper is being used."
         )
 
+    # Offline explanation fallback.
     explanation = [
-        {"kind": "say", "text": f"Let's talk about {topic} in {subject_name}."},
+        {
+            "kind": "say",
+            "text": f"Let's talk about {topic} in {subject_name}."
+        },
     ]
+
     analogy = _pick_analogy(topic_words)
+
     if analogy:
-        explanation.append({"kind": "imagine", "text": f"Imagine {analogy}."})
+        explanation.append({
+            "kind": "imagine",
+            "text": f"Imagine {analogy}."
+        })
+
     if book_lines:
         simple = []
+
         for line in book_lines[:4]:
-            short = line if len(line) < 180 else line[:177].rsplit(" ", 1)[0] + "..."
+            short = (
+                line if len(line) < 180
+                else line[:177].rsplit(" ", 1)[0] + "..."
+            )
             simple.append(short)
-        explanation.append({"kind": "book", "text": "Your book says it like this: " + " ".join(simple[:2])})
+
+        explanation.append({
+            "kind": "book",
+            "text": "Your book says it like this: " + " ".join(simple[:2])
+        })
+
         if len(simple) > 2:
-            explanation.append({"kind": "book", "text": "And this bit too: " + " ".join(simple[2:4])})
-        explanation.append({"kind": "say", "text": "So the big idea is: these parts of the book all talk about " + topic + ", and together they show how it works."})
+            explanation.append({
+                "kind": "book",
+                "text": "And this bit too: " + " ".join(simple[2:4])
+            })
+
+        explanation.append({
+            "kind": "say",
+            "text": (
+                "So the big idea is: these parts of the book all talk about "
+                + topic
+                + ", and together they show how it works."
+            )
+        })
+
     else:
         explanation.append({
             "kind": "say",
-            "text": f"I could not find {topic} in your uploaded textbooks. Configure Gemini on the server for a general AI explanation, or upload a book that covers this topic.",
+            "text": (
+                f"I could not find {topic} in your uploaded textbooks. "
+                "Configure OpenRouter on the server for a general AI explanation, "
+                "or upload a book that covers this topic."
+            )
         })
-    explanation.append({"kind": "check", "text": "Quick check: can you say what " + topic + " means in one sentence, without looking? If yes, you have got it."})
-    explanation.append({"kind": "say", "text": fallback_note})
+
+    explanation.append({
+        "kind": "check",
+        "text": (
+            "Quick check: can you say what "
+            + topic
+            + " means in one sentence, without looking? If yes, you have got it."
+        )
+    })
+
+    explanation.append({
+        "kind": "say",
+        "text": fallback_note
+    })
+
     return {
         "subject": subject_name,
         "topic": topic,
@@ -2103,7 +1788,6 @@ def explain_like_kid(data, subject_id, topic, query):
         "used_books": used_books,
         "note": "Offline textbook-based helper. Check important facts with your teacher.",
     }
-
 
 # ---------- textbook CRUD ----------
 
