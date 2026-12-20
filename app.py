@@ -616,7 +616,7 @@ def _gemini_read_book_task(book_id, pdf_bytes):
         chunks = []
         failed_pages = []
 
-        batch_size = 10
+        batch_size = 2
 
         for start in range(0, total, batch_size):
             end = min(start + batch_size, total)
