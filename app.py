@@ -1249,14 +1249,27 @@ ACTIVE_BOOK_QUIZZES = {}
 
 MIN_QUESTIONS = 5
 
-
 def _book_subject_name(book_id):
     data = load_data()
     browser_id = get_browser_id()
-    book = next((b for b in data.get("textbooks", []) if b["id"] == book_id), None)
+
+    book = next(
+        (
+            b for b in data.get("textbooks", [])
+            if b.get("id") == book_id
+        ),
+        None
+    )
+
     if not book:
         return "Book"
-    return book.get("name", "Book")
+
+    return (
+        book.get("subject_name")
+        or book.get("subject")
+        or book.get("name")
+        or "Book"
+    )
 
 
 def _parse_gemini_json(raw):
@@ -1548,9 +1561,9 @@ def start_book_quiz(book_id, query):
 
     try:
         qs, err = _generate_gemini_book_questions(text, query)
-    except Exception:
-        app.logger.exception("Gemini Quiz Maker request failed")
-        return None, "Gemini couldn't generate the quiz right now. Please try again in a moment."
+    except Exception as exc:
+        app.logger.exception("Quiz Maker request failed")
+        return None, f"Quiz Maker error: {str(exc)[:300]}"
 
     if err:
         return None, err
