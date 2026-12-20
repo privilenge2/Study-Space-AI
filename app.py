@@ -932,7 +932,7 @@ def _scan_book(text, query):
     if current_passage:
         passages.append(" ".join(current_passage))
 
-    # Limit the amount of text sent to Gemini
+    # Limit the amount of text sent to AI
     result = []
     total_length = 0
     max_length = 18000
@@ -1089,21 +1089,25 @@ def _book_subject_name(book_id):
     )
 
 
-def _parse_gemini_json(raw):
-    """Parse a JSON object even if Gemini wraps it in a Markdown code fence."""
+def _parse_openrouter_json(raw):
+    """Parse a JSON object returned by OpenRouter."""
     cleaned = (raw or "").strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
     start = cleaned.find("{")
     end = cleaned.rfind("}")
+
     if start < 0 or end <= start:
-        raise RuntimeError("Gemini did not return quiz data in the expected format. Please try again.")
+        raise RuntimeError("OpenRouter did not return quiz data in the expected format.")
+
     try:
         parsed = json.loads(cleaned[start:end + 1])
     except json.JSONDecodeError:
-        raise RuntimeError("Gemini returned invalid quiz data. Please try again.") from None
+        raise RuntimeError("OpenRouter returned invalid quiz data.") from None
+
     if not isinstance(parsed, dict):
-        raise RuntimeError("Gemini returned invalid quiz data. Please try again.")
+        raise RuntimeError("OpenRouter returned invalid quiz data.")
+
     return parsed
 
 def _normalize_quote(text):
@@ -1117,13 +1121,12 @@ def _normalize_quote(text):
 
     return text.strip()
 
-def _generate_gemini_book_questions(text, query):
+def _generate_openrouter_book_questions(text, query):
     """Generate five textbook-grounded multiple-choice questions with Gemini."""
     extract = _scan_book(text, query)
     print("Quiz topic:", query)
     print("Book text length:", len(text))
     print("Extracted passages:", len(extract))
-    print("API key available:", bool(_ai_api_key()))
     if not extract:
         return None, "I couldn't find relevant passages about that topic in this textbook. Try a topic or keyword used in the book."
 
@@ -1275,8 +1278,8 @@ def _generate_gemini_book_questions(text, query):
 )
 
 
-    raw = _call_ai(prompt, _ai_api_key(), max_output_tokens=2400)
-    payload = _parse_gemini_json(raw)
+    raw = _call_openrouter(prompt, max_output_tokens=2400)
+    payload = _parse_openrouter_json(raw)
     generated = payload.get("questions", [])
     print("\n--- GEMINI DEBUG ---")
 
@@ -1371,13 +1374,8 @@ def start_book_quiz(book_id, query):
     if not query:
         return None, "Enter a topic for your quiz."
 
-    api_key = _ai_api_key()
-
-    if not api_key:
-        return None, "Gemini is not configured. Check your local .env file and restart the app."
-
     try:
-        qs, err = _generate_gemini_book_questions(text, query)
+        qs, err = _generate_openrouter_book_questions(text, query)
     except Exception as exc:
         app.logger.exception("Quiz Maker request failed")
         return None, f"Quiz Maker error: {str(exc)[:300]}"
@@ -1413,7 +1411,7 @@ def start_book_quiz(book_id, query):
         "quiz_id": state["id"],
         "total": len(qs),
         "number": 1,
-        "provider": "Gemini",
+        "provider": "OpenRouter",
         "question": first,
     }, None
 
