@@ -1605,42 +1605,141 @@ def _ai_api_key():
     """Read the Gemini key from the server environment; never from the browser."""
     return os.environ.get("GEMINI_API_KEY", "").strip()
 
+def _call_openrouter(prompt, max_output_tokens=700):
+    """Call OpenRouter using the server-side API key."""
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
 
-def _call_gemini(api_key, prompt, max_output_tokens=700):
-    """Call the configured Gemini model using the server-side API key."""
-    # Keep the model configurable because providers can change model availability.
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        + model
-        + ":generateContent"
-    )
+    if not api_key:
+        raise RuntimeError("OpenRouter API key is not configured.")
+
+    model = os.environ.get(
+        "OPENROUTER_MODEL",
+        "nvidia/nemotron-3.5-super-vl:free"
+    ).strip()
+
+    url = "https://openrouter.ai/api/v1/chat/completions"
+
     payload = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.4, "maxOutputTokens": max_output_tokens},
+        "model": model,
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        "temperature": 0.4,
+        "max_tokens": max_output_tokens
     }).encode("utf-8")
+
     req = urllib.request.Request(url, data=payload, method="POST")
     req.add_header("Content-Type", "application/json")
-    req.add_header("x-goog-api-key", api_key)
+    req.add_header("Authorization", f"Bearer {api_key}")
+
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             body = json.loads(resp.read())
+
     except urllib.error.HTTPError as exc:
-        provider_message = ""
+        message = ""
         try:
-            provider_message = json.loads(exc.read()).get("error", {}).get("message", "")
+            error_body = json.loads(exc.read())
+            message = (
+                error_body.get("error", {}).get("message", "")
+                if isinstance(error_body.get("error"), dict)
+                else str(error_body.get("error", ""))
+            )
         except Exception:
             pass
-        # The browser never receives the request URL, which contains the key.
+
         raise RuntimeError(
-            f"Gemini API returned HTTP {exc.code}"
-            + (f": {provider_message[:240]}" if provider_message else "")
+            f"OpenRouter returned HTTP {exc.code}"
+            + (f": {message[:240]}" if message else "")
         ) from None
 
     try:
-        return body["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError, TypeError):
-        raise RuntimeError("Gemini returned an empty or unexpected response.") from None
+        content = body["choices"][0]["message"]["content"]
+
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict)
+            )
+
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError()
+
+        return content.strip()
+
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise RuntimeError(
+            "OpenRouter returned an empty or unexpected response."
+        ) from None
+
+def _call_gemini(api_key, prompt, max_output_tokens=700):
+    """Try Gemini first, then automatically fall back to OpenRouter."""
+
+    gemini_error = None
+
+    # First attempt: Gemini
+    if api_key:
+        try:
+            model = os.environ.get(
+                "GEMINI_MODEL",
+                "gemini-2.5-flash"
+            ).strip()
+
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                + model
+                + ":generateContent"
+            )
+
+            payload = json.dumps({
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.4,
+                    "maxOutputTokens": max_output_tokens
+                },
+            }).encode("utf-8")
+
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                method="POST"
+            )
+
+            req.add_header("Content-Type", "application/json")
+            req.add_header("x-goog-api-key", api_key)
+
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                body = json.loads(resp.read())
+
+            return body["candidates"][0]["content"]["parts"][0]["text"]
+
+        except Exception as exc:
+            gemini_error = str(exc)
+            app.logger.warning(
+                "Gemini failed. Trying OpenRouter: %s",
+                gemini_error[:250]
+            )
+
+    else:
+        gemini_error = "Gemini API key is missing."
+
+    # Second attempt: OpenRouter
+    try:
+        result = _call_openrouter(prompt, max_output_tokens)
+
+        app.logger.info("OpenRouter fallback succeeded.")
+
+        return result
+
+    except Exception as openrouter_error:
+        app.logger.exception("OpenRouter fallback failed.")
+
+        raise RuntimeError(
+            "Both AI providers failed. "
+            f"Gemini: {gemini_error[:180]} | "
+            f"OpenRouter: {str(openrouter_error)[:180]}"
+        ) from None
 
 
 def _ai_explain(api_key, subject_name, topic, extract):
