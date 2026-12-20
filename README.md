@@ -1,2 +1,2 @@
 # Study-Space-AI
-About study routines,quizzes etc
+A web-application about study routines,quizzes etc
