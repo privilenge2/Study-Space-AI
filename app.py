@@ -654,7 +654,7 @@ def _tesseract_extract_page_text(page):
     """Extract text from one PDF page using local Tesseract OCR."""
 
     # Render the PDF page as an image.
-    pix = page.get_pixmap(dpi=220, alpha=False)
+    pix = page.get_pixmap(dpi=150, alpha=False)
 
     image = Image.frombytes(
         "RGB",
@@ -662,21 +662,13 @@ def _tesseract_extract_page_text(page):
         pix.samples
     )
 
-    # Check which OCR languages are installed.
-    languages = pytesseract.get_languages(config="")
-
-    if "eng" not in languages:
-        raise RuntimeError(
-            "English Tesseract language data is missing."
-        )
-
-    language = "eng+ben" if "ben" in languages else "eng"
+    language = "eng"
 
     # Extract the text.
     extracted = pytesseract.image_to_string(
         image,
         lang=language,
-        config="--psm 3"
+        config="--psm 6"
     )
 
     return extracted.strip()
