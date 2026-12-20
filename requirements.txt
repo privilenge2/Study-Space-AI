@@ -3,3 +3,4 @@ pymupdf>=1.24
 google-genai
 python-dotenv
 gunicorn
+PyMuPDF
