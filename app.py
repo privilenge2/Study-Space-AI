@@ -18,19 +18,19 @@ from flask import Flask, jsonify, render_template, request, session
 import pymupdf
 from dotenv import load_dotenv
 
+
 BASE_DIR = Path(__file__).resolve().parent
 
 import shutil
 import platform
 
+import shutil
+import platform
+
 if platform.system() == "Windows":
-    TESSERACT_EXE = Path(
-        r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-    )
+    TESSERACT_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
 else:
-    TESSERACT_EXE = Path(
-        shutil.which("tesseract") or "/usr/bin/tesseract"
-    )
+    TESSERACT_EXE = Path(shutil.which("tesseract") or "/usr/bin/tesseract")
 
 pytesseract.pytesseract.tesseract_cmd = str(TESSERACT_EXE)
 
