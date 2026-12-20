@@ -14,10 +14,8 @@ from flask import Flask, jsonify, render_template, request
 import pymupdf
 
 BASE_DIR = Path(__file__).resolve().parent
-from dotenv import load_dotenv
-load_dotenv()
 
-BASE_DIR = Path(__file__).resolve().parent
+from dotenv import load_dotenv
 load_dotenv(BASE_DIR / "api.env")
 DATA_DIR = BASE_DIR / "data"
 DATA_FILE = DATA_DIR / "data.json"
