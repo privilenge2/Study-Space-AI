@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import re
@@ -10,24 +11,35 @@ import uuid
 from datetime import date, datetime as dt, timedelta, timezone
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request
+import pytesseract
+from PIL import Image
+
+from flask import Flask, jsonify, render_template, request, session
 import pymupdf
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
-from dotenv import load_dotenv
-load_dotenv()
+
+TESSERACT_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+pytesseract.pytesseract.tesseract_cmd = str(TESSERACT_EXE)
+
+load_dotenv(BASE_DIR / "api.env")
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / "api.env")
 DATA_DIR = BASE_DIR / "data"
-DATA_FILE = DATA_DIR / "data.json"
+USERS_DIR = DATA_DIR / "users"
 SAMPLE_FILE = DATA_DIR / "sample_data.json"
 QUESTIONS_FILE = DATA_DIR / "questions.json"
-BOOKS_DIR = DATA_DIR / "books"   # extracted text of uploaded textbooks
-TESSERACT_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+BOOKS_DIR = DATA_DIR / "books"
 TESSDATA_DIR = DATA_DIR / "tessdata"
 
 app = Flask(__name__)
+
+app.secret_key = os.environ.get("SECRET_KEY", "study-space-local-secret-change-me")
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 # Quizzes in progress live in memory; finished scores are saved to data.json.
 ACTIVE_QUIZZES = {}
@@ -53,6 +65,8 @@ FILLER_STARTS = ("however", "therefore", "moreover", "meanwhile", "although", "b
 
 # ---------- storage helpers ----------
 
+# ---------- storage helpers ----------
+
 def _new_id(prefix):
     return prefix + "_" + uuid.uuid4().hex[:8]
 
@@ -61,56 +75,76 @@ def _read_json(path):
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
-
-def _write_json(path, obj):
+def _write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
 
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 def fresh_sample_data():
-    raw = _read_json(SAMPLE_FILE)
-    today = date.today()
-    data = {
-        "student_name": "",
-        "daily_minutes": raw.get("daily_minutes", 60),
-        "subjects": raw.get("subjects", []),
+    if SAMPLE_FILE.exists():
+        return _read_json(SAMPLE_FILE)
+
+    return {
+        "student_name": "Student",
+        "daily_minutes": 60,
+        "subjects": [],
         "tasks": [],
-        "notes": raw.get("notes", []),
+        "notes": [],
         "marks": [],
         "quiz_levels": {},
         "quiz_history": [],
         "study_sessions": [],
-        "subject_prefs": [],
+        "subject_prefs": {},
         "textbooks": [],
     }
-    for t in raw.get("tasks", []):
-        task = {k: v for k, v in t.items() if k != "due_offset_days"}
-        task["due"] = (today + timedelta(days=t.get("due_offset_days", 0))).isoformat()
-        data["tasks"].append(task)
-    for m in raw.get("marks", []):
-        mark = {k: v for k, v in m.items() if k != "date_offset_days"}
-        mark["date"] = (today + timedelta(days=m.get("date_offset_days", 0))).isoformat()
-        data["marks"].append(mark)
-    return data
+
+def get_browser_id():
+    browser_id = session.get("browser_id")
+
+    if not browser_id:
+        browser_id = uuid.uuid4().hex
+        session["browser_id"] = browser_id
+        session.permanent = True
+
+    return browser_id
+
+
+def get_user_data_file():
+    USERS_DIR.mkdir(parents=True, exist_ok=True)
+    return USERS_DIR / f"{get_browser_id()}.json"
 
 
 def load_data():
-    if DATA_FILE.exists():
-        return _read_json(DATA_FILE)
+    user_file = get_user_data_file()
+
+    if user_file.exists():
+        return _read_json(user_file)
+
     data = fresh_sample_data()
     save_data(data)
     return data
 
 
 def save_data(data):
-    _write_json(DATA_FILE, data)
+    user_file = get_user_data_file()
+    _write_json(user_file, data)
 
 
 def reset_data():
     data = fresh_sample_data()
     save_data(data)
-    ACTIVE_QUIZZES.clear()
+
+    browser_id = get_browser_id()
+
+    quizzes_to_remove = [
+        key for key in ACTIVE_QUIZZES
+        if key[0] == browser_id
+    ]
+
+    for key in quizzes_to_remove:
+        ACTIVE_QUIZZES.pop(key, None)
+
     return data
 
 
@@ -371,7 +405,8 @@ def start_quiz(data, subject_id, topic):
     q = _next_question(state, questions)
     state["asked"].append(q["id"])
     state["current"] = q["id"]
-    ACTIVE_QUIZZES[state["id"]] = state
+    browser_id = get_browser_id()
+    ACTIVE_QUIZZES[(browser_id, state["id"])] = state
     return {
         "quiz_id": state["id"],
         "subject": sub["name"],
@@ -384,7 +419,8 @@ def start_quiz(data, subject_id, topic):
 
 
 def answer_quiz(data, quiz_id, choice):
-    state = ACTIVE_QUIZZES.get(quiz_id)
+    browser_id = get_browser_id()
+    state = ACTIVE_QUIZZES.get((browser_id, quiz_id))
     if not state:
         return None, "That quiz is no longer active. Please start a new one."
     questions = load_questions()
@@ -439,7 +475,8 @@ def answer_quiz(data, quiz_id, choice):
         })
         data["quiz_history"] = history[-20:]
         save_data(data)
-        ACTIVE_QUIZZES.pop(quiz_id, None)
+        browser_id = get_browser_id()
+        ACTIVE_QUIZZES.pop((browser_id, quiz_id), None)
         result.update({
             "done": True,
             "total": total,
@@ -464,14 +501,22 @@ def answer_quiz(data, quiz_id, choice):
 
 # ---------- AI Helper 3: textbook scanner (quiz from a real book) ----------
 
-def _book_text_path(book_id):
-    return BOOKS_DIR / f"{book_id}.txt"
+def _book_text_path(book_id, browser_id=None):
+    if browser_id is None:
+        browser_id = get_browser_id()
+
+    user_books_dir = BOOKS_DIR / browser_id
+    user_books_dir.mkdir(parents=True, exist_ok=True)
+
+    return user_books_dir / f"{book_id}.txt"
 
 
 def _load_book_text(book_id):
     path = _book_text_path(book_id)
+
     if not path.exists():
         return None
+
     return path.read_text(encoding="utf-8")
 
 
@@ -598,109 +643,141 @@ def _gemini_extract_page_text(page, page_number):
     return _gemini_extract_pages_text([page], page_number)
 
 
+def _tesseract_extract_page_text(page):
+    """Extract text from one PDF page using local Tesseract OCR."""
+
+    # Render the PDF page as an image.
+    pix = page.get_pixmap(dpi=220, alpha=False)
+
+    image = Image.frombytes(
+        "RGB",
+        (pix.width, pix.height),
+        pix.samples
+    )
+
+    # Check which OCR languages are installed.
+    languages = pytesseract.get_languages(config="")
+
+    if "eng" not in languages:
+        raise RuntimeError(
+            "English Tesseract language data is missing."
+        )
+
+    language = "eng+ben" if "ben" in languages else "eng"
+
+    # Extract the text.
+    extracted = pytesseract.image_to_string(
+        image,
+        lang=language,
+        config="--psm 3"
+    )
+
+    return extracted.strip()
 
 
-def _gemini_read_book_task(book_id, pdf_bytes):
-    """Read a scanned book in batches of 3 pages using Gemini Vision."""
+
+
+def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
+    """Read scanned textbooks locally using Tesseract OCR."""
+
     doc = None
 
     try:
-        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-        total = doc.page_count
+        doc = pymupdf.open(
+            stream=pdf_bytes,
+            filetype="pdf"
+        )
 
-        OCR_PROGRESS[book_id] = {
+        total = doc.page_count
+        chunks = []
+        failed_pages = []
+
+        languages = pytesseract.get_languages(config="")
+        bengali_available = "ben" in languages
+
+        OCR_PROGRESS[(browser_id, book_id)] = {
             "done": 0,
             "total": total,
         }
 
-        chunks = []
-        failed_pages = []
-
-        batch_size = 2
-
-        for start in range(0, total, batch_size):
-            end = min(start + batch_size, total)
-
-            pages = [
-                doc[index]
-                for index in range(start, end)
-            ]
+        for index in range(total):
+            page = doc[index]
+            page_number = index + 1
 
             try:
-                batch_text = _gemini_extract_pages_text(
-                    pages,
-                    start + 1,
-                )
+                # First try normal PDF text extraction.
+                page_text = page.get_text("text").strip()
 
-                chunks.append(batch_text)
+                # If the page has little selectable text,
+                # use Tesseract to read its scanned image.
+                if len(page_text) < 40:
+                    page_text = _tesseract_extract_page_text(page)
+
+                if page_text:
+                    chunks.append(
+                        f"[PAGE {page_number}]\n{page_text}"
+                    )
+                else:
+                    chunks.append("")
+                    failed_pages.append(page_number)
 
             except Exception:
                 app.logger.exception(
-                    "Gemini batch failed for pages %s-%s of book %s",
-                    start + 1,
-                    end,
-                    book_id,
+                    "OCR failed on page %s of book %s",
+                    page_number,
+                    book_id
                 )
 
-                # Retry failed batches one page at a time.
-                for index, page in enumerate(pages):
-                    page_number = start + index + 1
+                chunks.append("")
+                failed_pages.append(page_number)
 
-                    try:
-                        page_text = _gemini_extract_page_text(
-                            page,
-                            page_number,
-                        )
-                        chunks.append(page_text)
-
-                    except Exception:
-                        app.logger.exception(
-                            "Gemini could not read page %s of book %s",
-                            page_number,
-                            book_id,
-                        )
-                        chunks.append("")
-                        failed_pages.append(page_number)
-
-            OCR_PROGRESS[book_id] = {
-                "done": end,
+            OCR_PROGRESS[(browser_id, book_id)] = {
+                "done": page_number,
                 "total": total,
             }
 
         extracted_text = _clean_text("\n\n".join(chunks))
 
         if len(extracted_text) < 200:
-            OCR_PROGRESS[book_id] = {
+            OCR_PROGRESS[(browser_id, book_id)] = {
                 "error": (
-                    "Gemini could not extract enough readable text. "
-                    "Try a clearer PDF."
+                    "Tesseract could not extract enough readable text. "
+                    "Check the PDF quality and language data."
                 )
             }
             return
 
-        BOOKS_DIR.mkdir(parents=True, exist_ok=True)
-
-        _book_text_path(book_id).write_text(
+        _book_text_path(book_id, browser_id).write_text(
             extracted_text,
-            encoding="utf-8",
+            encoding="utf-8"
         )
 
-        OCR_PROGRESS[book_id] = {
+        warnings = []
+
+        if failed_pages:
+            warnings.append(
+                f"Could not read pages: {failed_pages}"
+            )
+
+        if not bengali_available:
+            warnings.append(
+                "Bengali language data is not installed. "
+                "Only English OCR was used."
+            )
+
+        OCR_PROGRESS[(browser_id, book_id)] = {
             "done": total,
             "total": total,
             "ready": True,
-            "warning": (
-                f"Could not read pages: {failed_pages}"
-                if failed_pages else None
-            ),
+            "warning": "; ".join(warnings) if warnings else None,
         }
 
     except Exception as exc:
         app.logger.exception(
-            "Gemini scanned-book processing failed"
+            "Tesseract scanned-book processing failed"
         )
 
-        OCR_PROGRESS[book_id] = {
+        OCR_PROGRESS[(browser_id, book_id)] = {
             "error": f"Reading the book failed: {str(exc)[:250]}"
         }
 
@@ -731,23 +808,23 @@ def _ocr_book_task(book_id, pdf_bytes, lang):
     try:
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         total = doc.page_count
-        OCR_PROGRESS[book_id] = {"done": 0, "total": total}
+        OCR_PROGRESS[(browser_id, book_id)] = {"done": 0, "total": total}
         chunks = []
         for page in doc:
             try:
                 chunks.append(_ocr_page(page, lang, tmp_dir))
             except Exception:
                 chunks.append("")
-            OCR_PROGRESS[book_id] = {"done": len(chunks), "total": total}
+            OCR_PROGRESS[(browser_id, book_id)] = {"done": len(chunks), "total": total}
         doc.close()
         text = _clean_text("\n".join(chunks))
         if len(text) < 200:
-            OCR_PROGRESS[book_id] = {"error": "The pages were read, but almost no text came out. Try a clearer PDF or a different language."}
+            OCR_PROGRESS[(browser_id, book_id)] = {"error": "The pages were read, but almost no text came out. Try a clearer PDF or a different language."}
             return
         _book_text_path(book_id).write_text(text, encoding="utf-8")
-        OCR_PROGRESS[book_id] = {"done": total, "total": total, "ready": True}
+        OCR_PROGRESS[(browser_id, book_id)] = {"done": total, "total": total, "ready": True}
     except Exception as e:
-        OCR_PROGRESS[book_id] = {"error": f"Reading the book failed: {e}"}
+        OCR_PROGRESS[(browser_id, book_id)] = {"error": f"Reading the book failed: {e}"}
 
 
 def _clean_text(raw):
@@ -985,6 +1062,7 @@ MIN_QUESTIONS = 5
 
 def _book_subject_name(book_id):
     data = load_data()
+    browser_id = get_browser_id()
     book = next((b for b in data.get("textbooks", []) if b["id"] == book_id), None)
     if not book:
         return "Book"
@@ -1263,26 +1341,36 @@ def _generate_gemini_book_questions(text, query):
 
 
 def start_book_quiz(book_id, query):
+    browser_id = get_browser_id()
+
     text = _load_book_text(book_id)
+
     if text is None:
         return None, "This book is still being read, or its text is missing. Check the Home page."
+
     if not query:
         return None, "Enter a topic for your quiz."
+
     api_key = _ai_api_key()
+
     if not api_key:
         return None, "Gemini is not configured. Check your local .env file and restart the app."
-    
 
     try:
         qs, err = _generate_gemini_book_questions(text, query)
     except Exception:
         app.logger.exception("Gemini Quiz Maker request failed")
         return None, "Gemini couldn't generate the quiz right now. Please try again in a moment."
+
     if err:
         return None, err
 
+    if not qs:
+        return None, "No questions were generated. Please try again."
+
     state = {
         "id": _new_id("bk"),
+        "browser_id": browser_id,
         "book_id": book_id,
         "query": query,
         "subject_name": _book_subject_name(book_id),
@@ -1292,9 +1380,15 @@ def start_book_quiz(book_id, query):
         "results": [],
         "asked": [],
     }
-    ACTIVE_BOOK_QUIZZES[state["id"]] = state
+
+    ACTIVE_BOOK_QUIZZES[(browser_id, state["id"])] = state
+
     first_id = state["order"][0]
-    first = {k: v for k, v in state["questions"][first_id].items() if k != "answer"}
+    first = {
+        k: v for k, v in state["questions"][first_id].items()
+        if k != "answer"
+    }
+
     return {
         "quiz_id": state["id"],
         "total": len(qs),
@@ -1305,21 +1399,35 @@ def start_book_quiz(book_id, query):
 
 
 def answer_book_quiz(quiz_id, question_id, choice):
-    state = ACTIVE_BOOK_QUIZZES.get(quiz_id)
+    browser_id = get_browser_id()
+    quiz_key = (browser_id, quiz_id)
+
+    state = ACTIVE_BOOK_QUIZZES.get(quiz_key)
+
     if not state:
         return None, "That quiz is no longer active. Scan the book again."
+
     stored = state["questions"].get(question_id)
+
     if stored is None:
         return None, "Question not found in this quiz."
+
     try:
         choice = int(choice)
     except (TypeError, ValueError):
         return None, "Pick an answer first."
+
     if choice < 0 or choice >= len(stored["options"]):
         return None, "Pick an answer first."
+
+    if question_id in state["asked"]:
+        return None, "You have already answered this question."
+
     was_correct = choice == stored["answer"]
+
     if was_correct:
         state["correct"] += 1
+
     state["results"].append({
         "question": stored["question"],
         "chosen": stored["options"][choice],
@@ -1327,8 +1435,14 @@ def answer_book_quiz(quiz_id, question_id, choice):
         "was_correct": was_correct,
         "explanation": stored["explanation"],
     })
+
     state.setdefault("asked", []).append(question_id)
-    remaining = [qid for qid in state["order"] if qid not in state["asked"]]
+
+    remaining = [
+        qid for qid in state["order"]
+        if qid not in state["asked"]
+    ]
+
     result = {
         "was_correct": was_correct,
         "correct_index": stored["answer"],
@@ -1338,14 +1452,24 @@ def answer_book_quiz(quiz_id, question_id, choice):
         "number": len(state["asked"]),
         "total": len(state["order"]),
     }
+
     if not remaining:
-        ACTIVE_BOOK_QUIZZES.pop(quiz_id, None)
+        ACTIVE_BOOK_QUIZZES.pop(quiz_key, None)
+
         result["done"] = True
+
         total = len(state["order"])
-        result["summary"] = {"score": state["correct"], "total": total, "results": state["results"]}
-        # Save every completed textbook quiz; My Progress identifies weak topics from scores.
+
+        result["summary"] = {
+            "score": state["correct"],
+            "total": total,
+            "results": state["results"],
+        }
+
         data = load_data()
+
         history = data.setdefault("quiz_history", [])
+
         history.append({
             "subject": state.get("subject_name", "Book"),
             "topic": state["query"] or "Book reading",
@@ -1354,13 +1478,22 @@ def answer_book_quiz(quiz_id, question_id, choice):
             "level_reached": 1,
             "date": date.today().isoformat(),
         })
+
         data["quiz_history"] = history[-20:]
+
         save_data(data)
+
     else:
         nxt_id = remaining[0]
-        nxt = {k: v for k, v in state["questions"][nxt_id].items() if k != "answer"}
+
+        nxt = {
+            k: v for k, v in state["questions"][nxt_id].items()
+            if k != "answer"
+        }
+
         result["done"] = False
         result["question"] = nxt
+
     return result, None
 
 
@@ -1766,6 +1899,7 @@ def api_upload_textbook():
         return _error("The book must be a PDF file.")
     pdf_bytes = file.read()
     data = load_data()
+    browser_id = get_browser_id()
     subject = next((s for s in data.get("subjects", [])
                     if _subject_key(s["name"]) == _subject_key(subject_name)), None)
     if subject is None:
@@ -1819,7 +1953,7 @@ def api_upload_textbook():
     BOOKS_DIR.mkdir(parents=True, exist_ok=True)
     thread = threading.Thread(
     target=_gemini_read_book_task,
-    args=(book["id"], pdf_bytes),
+    args=(book["id"], pdf_bytes, browser_id),
     daemon=True,)
     thread.start()
     return jsonify({"book": {**book, "chars": 0}, "subject": subject, "reading": True}), 201
@@ -1854,27 +1988,49 @@ def _extract_pdf_text_from_bytes(pdf_bytes):
 @app.get("/api/textbooks/<book_id>/progress")
 def api_textbook_progress(book_id):
     data = load_data()
-    book = next((b for b in data.get("textbooks", []) if b["id"] == book_id), None)
+
+    book = next(
+        (b for b in data.get("textbooks", []) if b["id"] == book_id),
+        None
+    )
+
     if not book:
         return _error("Book not found.", 404)
-    progress = OCR_PROGRESS.get(book_id)
+
+    browser_id = get_browser_id()
+    progress = OCR_PROGRESS.get((browser_id, book_id))
+
     if book.get("status") == "reading" and progress and progress.get("ready"):
         book["status"] = "ready"
         save_data(data)
-    return jsonify(progress or {"done": 0, "total": book.get("pages", 0)})
+
+    return jsonify(
+        progress or {"done": 0, "total": book.get("pages", 0)}
+    )
 
 
 @app.delete("/api/textbooks/<book_id>")
 def api_delete_textbook(book_id):
     data = load_data()
+
     if not any(b["id"] == book_id for b in data.get("textbooks", [])):
         return _error("Book not found.", 404)
-    data["textbooks"] = [b for b in data["textbooks"] if b["id"] != book_id]
+
+    data["textbooks"] = [
+        b for b in data["textbooks"]
+        if b["id"] != book_id
+    ]
+
     save_data(data)
-    OCR_PROGRESS.pop(book_id, None)
+
+    browser_id = get_browser_id()
+    OCR_PROGRESS.pop((browser_id, book_id), None)
+
     path = _book_text_path(book_id)
+
     if path.exists():
         path.unlink()
+
     return jsonify({"ok": True})
 
 
@@ -2190,7 +2346,8 @@ def _weak_topics(data):
 
 
 def _timer_status(data):
-    timer = ACTIVE_TIMER.get("study")
+    browser_id = get_browser_id()
+    timer = ACTIVE_TIMER.get((browser_id, "study"))
     if not timer:
         return {"running": False}
     return {
@@ -2215,13 +2372,19 @@ def api_timer_start():
         return _error("Pick a subject first.")
     _prune_sessions(data)
     save_data(data)
-    ACTIVE_TIMER["study"] = {"subject_id": subject_id, "started_at": dt.now(timezone.utc).isoformat()}
+    browser_id = get_browser_id()
+
+    ACTIVE_TIMER[(browser_id, "study")] = {
+        "subject_id": subject_id,
+        "started_at": dt.now(timezone.utc).isoformat()
+    }
     return jsonify({"ok": True, **_timer_status(data)})
 
 
 @app.post("/api/timer/stop")
 def api_timer_stop():
-    timer = ACTIVE_TIMER.pop("study", None)
+    browser_id = get_browser_id()
+    timer = ACTIVE_TIMER.pop((browser_id, "study"), None)
     if not timer:
         return _error("No timer is running.")
     data = load_data()
