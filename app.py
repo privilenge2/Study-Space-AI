@@ -709,7 +709,7 @@ def _gemini_read_book_task(book_id, pdf_bytes, browser_id):
 
                 # If the page has little selectable text,
                 # use Tesseract to read its scanned image.
-                if len(page_text) < 40:
+                if not page_text.strip():
                     page_text = _tesseract_extract_page_text(page)
 
                 if page_text:
