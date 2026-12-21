@@ -7,7 +7,7 @@
 <section class="panel" id="book-quiz-panel">
   <div class="panel-head">
     <h2>AI Helper: Quiz Maker</h2>
-    <p>Gemini reads relevant passages from your selected textbook and creates five multiple-choice questions.</p>
+    <p>Claude reads relevant passages from your selected textbook and creates five multiple-choice questions.</p>
   </div>
 
   <div class="form-row">
@@ -19,20 +19,20 @@
     </label>
   </div>
   <p class="button-row">
-    <button type="button" id="bookquiz-start" class="btn">Generate quiz with Gemini</button>
+    <button type="button" id="bookquiz-start" class="btn">Generate</button>
   </p>
 
   <div id="bookquiz-area" class="quiz-box" hidden></div>
 
-  <p class="ai-note">Gemini creates five multiple-choice questions using relevant passages from your selected textbook. After each answer, you will see an explanation and a supporting textbook quotation. If the book does not contain enough information about your topic, the Quiz Maker will tell you instead of inventing questions. AI-generated questions can still contain mistakes, so check important facts against your textbook.</p>
+  <p class="ai-note">Claude creates five multiple-choice questions using relevant passages from your selected textbook. After each answer, you will see an explanation and a supporting textbook quotation. If the book does not contain enough information about your topic, the Quiz Maker will tell you instead of inventing questions. AI-generated questions can still contain mistakes, so check important facts against your textbook.</p>
 
   <details class="why">
     <summary>How the Quiz Maker works</summary>
     <ul>
       <li>When you upload a PDF, Study Space extracts and saves its readable text.</li>
       <li>You select a textbook and enter a topic.</li>
-      <li>Study Space finds relevant passages in that textbook and sends those passages to Gemini through the secure Flask backend.</li>
-      <li>Gemini creates five multiple-choice questions, with four options and one correct answer each.</li>
+      <li>Study Space finds relevant passages in that textbook and sends those passages to Claude through the secure Flask backend.</li>
+      <li>Claude creates five multiple-choice questions, with four options and one correct answer each.</li>
       <li>After you answer, Study Space shows an explanation and a quotation from the textbook that supports the answer.</li>
       <li>Your completed quiz score is saved to My Progress. If there is not enough relevant textbook information, the app asks you to try another topic.</li>
     </ul>
@@ -61,15 +61,15 @@
 
   
 
-  <p class="ai-note">The Simple Explainer uses Gemini AI when the app owner configures it on the server. Relevant uploaded textbook passages are included when available. If Gemini is unavailable, the offline textbook helper is used. Check important facts with your teacher.</p>
+  <p class="ai-note">The Simple Explainer uses Claude AI when the app owner configures it on the server. Relevant uploaded textbook passages are included when available. If Claude is unavailable, the offline textbook helper is used. Check important facts with your teacher.</p>
 
   <details class="why">
     <summary>How the Simple Explainer works</summary>
     <ul>
-      <li>The explainer sends your subject and topic to Gemini AI through the Flask backend.</li>
+      <li>The explainer sends your subject and topic to Claude AI through the Flask backend.</li>
       <li>If an uploaded textbook contains relevant passages, they are provided as supporting context.</li>
-      <li>If no matching passage is found, Gemini can still explain the topic using general educational knowledge.</li>
-      <li>If Gemini is not configured or cannot be reached, the offline textbook helper is used instead.</li>
+      <li>If no matching passage is found, Claude can still explain the topic using general educational knowledge.</li>
+      <li>If Claude is not configured or cannot be reached, the offline textbook helper is used instead.</li>
     </ul>
   </details>
 </section>
