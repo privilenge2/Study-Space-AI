@@ -976,70 +976,94 @@ def start_book_quiz(book_id, query):
 
 def answer_book_quiz(quiz_id, question_id, choice):
     browser_id = get_browser_id()
+    key = (browser_id, quiz_id)
+
     with STATE_LOCK:
-        state = ACTIVE_BOOK_QUIZZES.get((browser_id, quiz_id))
-    if not state:
-        return None, "That book quiz is no longer active. Please start a new one."
+        state = ACTIVE_BOOK_QUIZZES.get(key)
+        if not state:
+            return None, "This quiz has expired or was not found. Start a new one."
 
-    order = state["order"]
-    idx = state["index"]
-    if idx >= len(order):
-        return None, "This quiz is already finished."
+        order = state["order"]
+        idx = state["index"]
+        if idx >= len(order):
+            return None, "This quiz is already finished."
 
-    expected_id = order[idx]
-    if question_id and question_id != expected_id:
-        return None, "Question mismatch. Please refresh the quiz."
+        expected_qid = order[idx]
+        if question_id and question_id != expected_qid:
+            return None, "That question is out of sync. Refresh or start a new quiz."
 
-    q = state["questions"][expected_id]
-    try:
-        choice = int(choice)
-    except (TypeError, ValueError):
-        return None, "Pick an answer first."
-    if choice < 0 or choice >= len(q["options"]):
-        return None, "Pick an answer first."
+        question = state["questions"][expected_qid]
+        try:
+            chosen_index = int(choice)
+        except (TypeError, ValueError):
+            return None, "Pick one of the four answer choices."
 
-    was_correct = choice == q["answer"]
-    if was_correct:
-        state["correct"] += 1
-    state["results"].append({
-        "question": q["question"],
-        "chosen": q["options"][choice],
-        "correct_answer": q["options"][q["answer"]],
-        "was_correct": was_correct,
-        "explanation": q["explanation"],
-    })
-    state["index"] = idx + 1
+        if chosen_index not in range(len(question["options"])):
+            return None, "Pick one of the four answer choices."
 
-    response = {
-        "was_correct": was_correct,
-        "correct_index": q["answer"],
-        "correct_answer": q["options"][q["answer"]],
-        "explanation": q["explanation"],
-        "score": state["correct"],
-    }
+        correct_index = int(question["answer"])
+        was_correct = chosen_index == correct_index
+        if was_correct:
+            state["correct"] += 1
 
-    if state["index"] >= len(order):
-        with STATE_LOCK:
-            ACTIVE_BOOK_QUIZZES.pop((browser_id, quiz_id), None)
-        response.update({
-            "done": True,
-            "total": len(order),
-            "summary": {
-                "score": state["correct"],
-                "total": len(order),
-                "results": state["results"],
-            },
-        })
-    else:
-        nxt = state["questions"][order[state["index"]]]
-        response.update({
-            "done": False,
-            "number": state["index"] + 1,
-            "total": len(order),
-            "question": {k: v for k, v in nxt.items() if k != "answer"},
-        })
-    return response, None
+        record = {
+            "question_id": expected_qid,
+            "question": question["question"],
+            "chosen": question["options"][chosen_index],
+            "chosen_index": chosen_index,
+            "correct_answer": question["options"][correct_index],
+            "correct_index": correct_index,
+            "was_correct": was_correct,
+            "explanation": question["explanation"],
+            "source": question.get("source", "textbook"),
+            "source_excerpt": question.get("source_excerpt", ""),
+        }
+        state["results"].append(record)
 
+        state["index"] += 1
+        done = state["index"] >= len(order)
+        total = len(order)
+
+        response = {
+            "done": done,
+            "number": state["index"] if not done else total,
+            "total": total,
+            "was_correct": was_correct,
+            "chosen_index": chosen_index,
+            "correct_index": correct_index,
+            "correct_answer": question["options"][correct_index],
+            "explanation": question["explanation"],
+        }
+
+        if done:
+            score = state["correct"]
+            summary = {
+                "score": score,
+                "total": total,
+                "topic": state["query"],
+                "subject": state.get("subject_name") or "General",
+                "results": list(state["results"]),
+            }
+            response["summary"] = summary
+
+            data = load_data()
+            history = data.setdefault("quiz_history", [])
+            history.append({
+                "subject": state.get("subject_name") or "General",
+                "topic": state["query"],
+                "score": score,
+                "total": total,
+                "level_reached": 1,
+                "source": "book_quiz",
+            })
+            save_data(data)
+
+            ACTIVE_BOOK_QUIZZES.pop(key, None)
+        else:
+            next_q = state["questions"][order[state["index"]]]
+            response["question"] = {k: v for k, v in next_q.items() if k != "answer"}
+
+        return response, None
 
 # ---------- AI Helper 4: kid-mode explainer ----------
 
