@@ -7,7 +7,7 @@
 <section class="panel" id="book-quiz-panel">
   <div class="panel-head">
     <h2>AI Helper: Quiz Maker</h2>
-    <p>Claude reads relevant passages from your selected textbook and creates five multiple-choice questions.</p>
+    <p>AI reads relevant passages from your selected textbook and creates five multiple-choice questions.</p>
   </div>
 
   <div class="form-row">
@@ -24,7 +24,7 @@
 
   <div id="bookquiz-area" class="quiz-box" hidden></div>
 
-  <p class="ai-note">Claude creates five multiple-choice questions using relevant passages from your selected textbook. After each answer, you will see an explanation and a supporting textbook quotation. If the book does not contain enough information about your topic, the Quiz Maker will tell you instead of inventing questions. AI-generated questions can still contain mistakes, so check important facts against your textbook.</p>
+  <p class="ai-note">The AI creates five multiple-choice questions using relevant passages from your selected textbook. After each answer, you will see an explanation and a supporting textbook quotation. If the book does not contain enough information about your topic, the Quiz Maker will tell you instead of inventing questions. AI-generated questions can still contain mistakes, so check important facts against your textbook.</p>
 
   <details class="why">
     <summary>How the Quiz Maker works</summary>
@@ -61,15 +61,15 @@
 
   
 
-  <p class="ai-note">The Simple Explainer uses Claude AI when the app owner configures it on the server. Relevant uploaded textbook passages are included when available. If Claude is unavailable, the offline textbook helper is used. Check important facts with your teacher.</p>
+  <p class="ai-note">The Simple Explainer uses AI when the app owner configures it on the server. Relevant uploaded textbook passages are included when available. If Claude is unavailable, the offline textbook helper is used. Check important facts with your teacher.</p>
 
   <details class="why">
     <summary>How the Simple Explainer works</summary>
     <ul>
-      <li>The explainer sends your subject and topic to Claude AI through the Flask backend.</li>
+      <li>The explainer sends your subject and topic to an AI through the Flask backend.</li>
       <li>If an uploaded textbook contains relevant passages, they are provided as supporting context.</li>
-      <li>If no matching passage is found, Claude can still explain the topic using general educational knowledge.</li>
-      <li>If Claude is not configured or cannot be reached, the offline textbook helper is used instead.</li>
+      <li>If no matching passage is found, AI can still explain the topic using general educational knowledge.</li>
+      <li>If AI is not configured or cannot be reached, the offline textbook helper is used instead.</li>
     </ul>
   </details>
 </section>
