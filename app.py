@@ -212,10 +212,10 @@ def build_plan(data, today=None, days=7):
     """Sort tasks by due date then priority and fill each day up to the daily minutes.
 
     Rules:
-      1. Tasks that are not done are sorted by due date (earliest first), then priority.
-      2. Each day gets the student's daily minutes, filled in that order.
-      3. One study session is at most 45 minutes, so a big task is split into pieces.
-      4. Work that does not fit in the 7 days is reported as unscheduled.
+        1. Tasks that are not done are sorted by due date (earliest first), then priority.
+        2. Each day gets the student's daily minutes, filled in that order.
+        3. One study session is at most 45 minutes, so a big task is split into pieces.
+        4. Work that does not fit in the 7 days is reported as unscheduled.
     """
     today = today or date.today()
     try:
@@ -669,7 +669,6 @@ def _content_words(sentence):
     return [w for w in words if w not in STOPWORDS and len(w) > 2]
 
 
-
 def _scan_book(text, query):
     """Search the entire textbook and collect relevant passages with context."""
 
@@ -769,7 +768,6 @@ def _scan_book(text, query):
     return result
 
 
-
 def _make_options(correct, distractor_pool):
     """Build a 4-option multiple-choice row around the correct answer."""
     pool = []
@@ -861,7 +859,7 @@ def _generate_book_questions(text, query, count=6):
             continue
         target = tokens[0]
         others = [t for s2 in sentences for t in re.findall(r"[\u0980-\u09FFa-zA-Z][\u0980-\u09FFa-zA-Z'-]+", s2)
-                  if len(t) > 5 and t.lower() != target.lower()]
+                    if len(t) > 5 and t.lower() != target.lower()]
         options = _make_options(target, others)
         if not options:
             continue
@@ -883,13 +881,12 @@ ACTIVE_BOOK_QUIZZES = {}
 MIN_QUESTIONS = 5
 
 
-
 def _book_subject_name(book_id):
     data = load_data()
 
     book = next(
         (b for b in data.get("textbooks", [])
-         if b.get("id") == book_id),
+        if b.get("id") == book_id),
         None
     )
 
@@ -900,7 +897,7 @@ def _book_subject_name(book_id):
 
     subject = next(
         (s for s in data.get("subjects", [])
-         if s.get("id") == subject_id),
+        if s.get("id") == subject_id),
         None
     )
 
@@ -940,7 +937,7 @@ def _normalize_quote(text):
 def _generate_claude_book_questions(text, query,subject_name=""):
     """Generate five textbook-grounded multiple-choice questions with Claude."""
     extract = _scan_book(text, query)
-    
+
     if not extract:
         return None, "I couldn't find relevant passages about that topic in this textbook. Try a topic or keyword used in the book."
 
@@ -951,8 +948,8 @@ def _generate_claude_book_questions(text, query,subject_name=""):
 
     book_context = text
 
-    
-    prompt = (
+
+prompt = (
     "You are creating a high-quality school quiz for a young student.\n\n"
 
     "STUDENT'S TOPIC: " + query[:120] + "\n\n"
@@ -1097,7 +1094,7 @@ def _generate_claude_book_questions(text, query,subject_name=""):
 )
 
 
-    raw = _call_claude(_ai_api_key(), prompt, max_output_tokens=2400)
+raw = _call_claude(_ai_api_key(), prompt, max_output_tokens=2400)
     payload = _parse_claude_json(raw)
     generated = payload.get("questions", [])
         if not isinstance(generated, list) or len(generated) < MIN_QUESTIONS:
@@ -1137,10 +1134,10 @@ def _generate_claude_book_questions(text, query,subject_name=""):
         # Reject questions without exactly four distinct options.
         if len(options) != 4:
             continue
-        
+
         if len({option.lower() for option in options}) != 4:
             continue
-        
+
         if answer_index not in range(4):
             continue
         source = str(item.get("source", "general_knowledge")).strip().lower()
@@ -1178,7 +1175,6 @@ def _generate_claude_book_questions(text, query,subject_name=""):
         return None, "Claude generated fewer than five usable questions. Please try again."
 
     return questions, None
-
 
 
 def start_book_quiz(book_id, query):
@@ -1277,7 +1273,7 @@ def _pick_analogy(topic_words):
 def _ai_api_key():
     """Read Claude's API key from Render environment variables."""
     return os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    
+
 def _call_claude(api_key, prompt, max_output_tokens=700):
     """Send a text request to Claude."""
     api_key = api_key or _ai_api_key()
@@ -1521,7 +1517,7 @@ def explain_like_kid(data, subject_id, topic, query):
                         f"Textbook context: {', '.join(used_books)}. "
                         if used_books
                         else "No matching uploaded textbook was found, "
-                             "so this uses general educational knowledge. "
+                            "so this uses general educational knowledge. "
                     )
                     + "Check important facts with your textbook or teacher."
                 ),
