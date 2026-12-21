@@ -941,7 +941,7 @@ def start_book_quiz(book_id, query):
         qs, err = _generate_claude_book_questions(text, query, subject_name)
     except Exception:
         app.logger.exception("Claude Quiz Maker request failed")
-        return None, "Claude couldn't generate the quiz right now. Please try again in a moment."
+        return None, f"Claude Quiz Maker failed ({type(exc).__name__}): {exc}"
 
     if err:
         return None, err
