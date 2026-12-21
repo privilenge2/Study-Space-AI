@@ -1442,32 +1442,35 @@ Return only the extracted textbook content.
                 "content": [
                     {
                         "type": "text",
-                        "text": prompt
+                        "text": prompt,
                     },
                     {
                         "type": "image",
                         "source": {
                             "type": "base64",
                             "media_type": "image/png",
-                            "data": image_data
-                        }
-                    }
-                ]
+                            "data": image_data,
+                        },
+                    },
+                ],
             }
-        ]
+        ],
     }
 
     req = urllib.request.Request(
-    "https://api.miraiapi.com/messages",
-    data=json.dumps(payload).encode("utf-8"),
-    headers={
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-        "anthropic-version": "2023-06-01"
-        "User-Agent": "StudySpace/1.0"
-    },
-    method="POST"
-)
+        "https://miraiapi.com",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "User-Agent": "StudySpace/1.0",
+        },
+        method="POST",
+    )
+
     try:
         with urllib.request.urlopen(req, timeout=180) as response:
             result = json.loads(response.read())
