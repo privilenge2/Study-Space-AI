@@ -499,7 +499,7 @@ function renderBookQuizFeedback(result) {
     setTimeout(() => {
       renderBookQuizQuestion({
         ...result.question,
-        number: result.number + 1,
+        number: Math.min(result.number, result.total),
         total: result.total
       });
     }, 1800);
