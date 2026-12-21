@@ -1360,12 +1360,14 @@ def _call_claude(api_key, prompt, max_output_tokens=700):
     }
 
     req = urllib.request.Request(
-        "https://api.miraiapi.com/v1/messages",
+        "https://api.miraiapi.com/messages",
         data=json.dumps(payload).encode("utf-8"),
         headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "Authorization": f"Bearer {api_key}",
+    "User-Agent": "StudySpace/1.0"
+    },
         method="POST"
     )
 
@@ -1456,15 +1458,16 @@ Return only the extracted textbook content.
     }
 
     req = urllib.request.Request(
-        "https://api.miraiapi.com/v1/messages",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST"
-    )
-
+    "https://api.miraiapi.com/messages",
+    data=json.dumps(payload).encode("utf-8"),
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "anthropic-version": "2023-06-01"
+        "User-Agent": "StudySpace/1.0"
+    },
+    method="POST"
+)
     try:
         with urllib.request.urlopen(req, timeout=180) as response:
             result = json.loads(response.read())
