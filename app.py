@@ -1461,7 +1461,7 @@ Return only the extracted textbook content.
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "x-api-key": api_key,
+            "Authorization": f"Bearer {api_key}",
             "anthropic-version": "2023-06-01"
         },
         method="POST"
