@@ -1360,12 +1360,11 @@ def _call_claude(api_key, prompt, max_output_tokens=700):
     }
 
     req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
+        "https://api.miraiapi.com/v1/messages",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01"
+            "Authorization": f"Bearer {api_key}",
         },
         method="POST"
     )
@@ -1457,12 +1456,11 @@ Return only the extracted textbook content.
     }
 
     req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
+        "https://api.miraiapi.com/v1/messages",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "anthropic-version": "2023-06-01"
         },
         method="POST"
     )
