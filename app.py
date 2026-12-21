@@ -817,25 +817,31 @@ def _generate_claude_book_questions(text, query, subject_name=""):
     source_text = "\n".join(extract).strip() if extract else ""
     has_excerpts = len(source_text) >= 100
 
-    # Fallback 1: use the start/body of the book if keyword matching missed.
+    book_sample = (text or "")[:6000]
     book_excerpt = source_text[:18000] if has_excerpts else (text or "")[:12000]
 
     prompt = (
         "You are creating a school quiz for a student.\n\n"
         f"STUDENT'S TOPIC: {query[:120]}\n"
         f"SUBJECT: {subject_name[:80]}\n\n"
-        f"Generate {MIN_QUESTIONS} clear multiple-choice questions on the topic. "
-        "Each question must have 4 distinct options and 1 answer_index (0-3).\n"
-        "If the textbook excerpts cover the topic, set source='textbook' and copy an exact "
-        "source_excerpt from TEXTBOOK EXCERPTS. If the PDF lacks enough info on the topic, "
-        "STILL generate the questions using reliable school knowledge and set "
-        "source='general_knowledge' with source_excerpt=''.\n\n"
+        "STEP 1 — DETECT READING LEVEL FROM THE PDF:\n"
+        "Inspect the wording, vocabulary, diagrams/examples, and concept depth in PDF SAMPLE.\n"
+        "Classify the book as one of: 'kids_elementary', 'middle_school', or 'high_school'.\n"
+        "Match EVERY question's difficulty, wording, and math/science depth to that level.\n"
+        "If the PDF is for kids, DO NOT ask 11th-grade, AP, or technical/jargon questions.\n\n"
+        "STEP 2 — GENERATE QUESTIONS:\n"
+        f"Return AT MOST {MIN_QUESTIONS} (and ideally {MIN_QUESTIONS}) clear multiple-choice "
+        "questions. Each must have 4 distinct options and 1 answer_index (0-3).\n"
+        "If the excerpts cover the topic, set source='textbook' and copy an exact "
+        "source_excerpt from TEXTBOOK EXCERPTS. Otherwise use source='general_knowledge' "
+        "and source_excerpt=''.\n\n"
         "Return ONLY valid JSON (no Markdown):\n"
-        '{"questions":[{"question":"...","options":["...","...","...","..."],'
-        '"answer_index":0,"explanation":"...","source":"general_knowledge",'
-        '"source_excerpt":"","interpreted_content":"","visual_description":""}]}\n\n'
-        "BOOK CONTEXT:\n"
-        + (text or "")[:8000]
+        '{"detected_level":"kids_elementary","questions":[{"question":"...",'
+        '"options":["...","...","...","..."],"answer_index":0,"explanation":"...",'
+        '"source":"general_knowledge","source_excerpt":"","interpreted_content":"",'
+        '"visual_description":""}]}\n\n'
+        "PDF SAMPLE (for reading-level detection):\n"
+        + book_sample
         + "\n\nTEXTBOOK EXCERPTS:\n"
         + book_excerpt
     )
@@ -890,10 +896,11 @@ def _generate_claude_book_questions(text, query, subject_name=""):
         if len(questions) >= MIN_QUESTIONS:
             break
 
-    # Fallback 2: accept 1+ valid questions instead of failing the whole quiz.
+    questions = questions[:MIN_QUESTIONS]
     if not questions:
         return None, "Claude could not generate usable questions. Please try again."
     return questions, None
+
 
 def start_book_quiz(book_id, query):
     browser_id = get_browser_id()
