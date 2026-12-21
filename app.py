@@ -814,30 +814,30 @@ def _book_subject_name(book_id):
 
 def _generate_claude_book_questions(text, query, subject_name=""):
     extract = _scan_book(text, query)
-    if not extract:
-        return None, "I couldn't find relevant passages about that topic in this textbook. Try a topic or keyword used in the book."
+    source_text = "\n".join(extract).strip() if extract else ""
+    has_excerpts = len(source_text) >= 100
 
-    source_text = "\n".join(extract)
-    if len(source_text.strip()) < 100:
-        return None, "There isn't enough relevant textbook information to make a reliable quiz about that topic. Try another topic."
+    # Fallback 1: use the start/body of the book if keyword matching missed.
+    book_excerpt = source_text[:18000] if has_excerpts else (text or "")[:12000]
 
     prompt = (
-        "You are creating a high-quality school quiz for a young student.\n\n"
+        "You are creating a school quiz for a student.\n\n"
         f"STUDENT'S TOPIC: {query[:120]}\n"
         f"SUBJECT: {subject_name[:80]}\n\n"
-        "Generate five clear, school-level multiple-choice questions testing understanding, "
-        "reasoning, and problem-solving. Each question must have exactly four distinct options "
-        "and one correct answer.\n"
-        "If textbook evidence is insufficient, use general_knowledge and leave source_excerpt empty.\n"
-        "If using textbook evidence, copy source_excerpt word-for-word from TEXTBOOK EXCERPTS.\n\n"
-        "Return ONLY valid JSON in this exact structure (no Markdown):\n"
-        "{\"questions\":[{\"question\":\"...\",\"options\":[\"...\",\"...\",\"...\",\"...\"],"
-        "\"answer_index\":0,\"explanation\":\"...\",\"source\":\"textbook\","
-        "\"source_excerpt\":\"\",\"interpreted_content\":\"\",\"visual_description\":\"\"}]}\n\n"
-        "FULLER BOOK CONTEXT:\n"
-        + text[:12000]
+        f"Generate {MIN_QUESTIONS} clear multiple-choice questions on the topic. "
+        "Each question must have 4 distinct options and 1 answer_index (0-3).\n"
+        "If the textbook excerpts cover the topic, set source='textbook' and copy an exact "
+        "source_excerpt from TEXTBOOK EXCERPTS. If the PDF lacks enough info on the topic, "
+        "STILL generate the questions using reliable school knowledge and set "
+        "source='general_knowledge' with source_excerpt=''.\n\n"
+        "Return ONLY valid JSON (no Markdown):\n"
+        '{"questions":[{"question":"...","options":["...","...","...","..."],'
+        '"answer_index":0,"explanation":"...","source":"general_knowledge",'
+        '"source_excerpt":"","interpreted_content":"","visual_description":""}]}\n\n'
+        "BOOK CONTEXT:\n"
+        + (text or "")[:8000]
         + "\n\nTEXTBOOK EXCERPTS:\n"
-        + source_text[:18000]
+        + book_excerpt
     )
 
     raw = _call_claude(_ai_api_key(), prompt, max_output_tokens=4000)
@@ -867,7 +867,11 @@ def _generate_claude_book_questions(text, query, subject_name=""):
         source = str(item.get("source", "general_knowledge")).strip().lower()
         if source not in ("textbook", "general_knowledge"):
             source = "general_knowledge"
-        if source == "textbook" and (not quote or _normalize_quote(quote) not in _normalize_quote(source_text)):
+        if source == "textbook" and (
+            not has_excerpts
+            or not quote
+            or _normalize_quote(quote) not in _normalize_quote(source_text)
+        ):
             source = "general_knowledge"
             quote = ""
 
@@ -886,10 +890,10 @@ def _generate_claude_book_questions(text, query, subject_name=""):
         if len(questions) >= MIN_QUESTIONS:
             break
 
-    if len(questions) < MIN_QUESTIONS:
-        return None, "Claude generated fewer than five usable questions. Please try again."
+    # Fallback 2: accept 1+ valid questions instead of failing the whole quiz.
+    if not questions:
+        return None, "Claude could not generate usable questions. Please try again."
     return questions, None
-
 
 def start_book_quiz(book_id, query):
     browser_id = get_browser_id()
