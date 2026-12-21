@@ -841,21 +841,22 @@ def _generate_claude_book_questions(text, query, subject_name=""):
         f"STUDENT'S TOPIC: {query[:120]}\n"
         f"SUBJECT: {subject_name[:80]}\n\n"
         "INSTRUCTIONS (FOLLOW IN ORDER):\n"
-        "1. CHECK THE WHOLE BOOK FIRST: Read BOTH WHOLE BOOK SAMPLE and MATCHED EXCERPTS "
-        "to see if the book covers the student's topic and has enough details for questions.\n"
-        "2. DETECT READING LEVEL FROM THE BOOK: Infer the book's actual grade/reading level "
+        "1. CHECK THE WHOLE BOOK FIRST: Inspect BOTH WHOLE BOOK SAMPLE and MATCHED EXCERPTS.\n"
+        "2. TOPIC AVAILABILITY: Determine if the student's topic is actually covered in the book. "
+        "If it is NOT found in the book, set topic_status='not_found' and include the exact phrase "
+        "'not found in the book' in book_note. If it IS covered, set topic_status='found'.\n"
+        "3. DETECT READING LEVEL FROM THE BOOK: Infer the book's actual grade/reading level "
         "from its vocabulary, sentence length, and examples ('kids_elementary', 'middle_school', "
         "or 'high_school'). Override subject-name bias: if the book is for kids, write simple, "
         "kid-friendly questions with NO formulas, jargon, or 11th-grade complexity.\n"
-        "3. GENERATE QUESTIONS WITH FALLBACK: Aim for up to "
+        "4. GENERATE QUESTIONS: Aim for up to "
         f"{MIN_QUESTIONS} multiple-choice questions (4 distinct options each, answer_index 0-3). "
-        "For each question, if the book has enough information on the topic, base it on the book "
-        "and set source='textbook' with an exact source_excerpt from the book. If the book does "
-        "NOT have enough information on the topic (or is too short/sparse), STILL generate the "
-        "questions on your own at that same reading level and set source='general_knowledge' "
-        "with source_excerpt=''.\n\n"
+        "Use source='textbook' with an exact source_excerpt only when supported by the book. "
+        "If the book lacks enough info on the topic, STILL generate questions at that reading "
+        "level with source='general_knowledge' and source_excerpt=''.\n\n"
         "Return ONLY valid JSON (no Markdown):\n"
-        '{"book_has_enough_info":true,"detected_level":"kids_elementary",'
+        '{"topic_status":"found","book_note":"",'
+        '"detected_level":"kids_elementary",'
         '"questions":[{"question":"...","options":["...","...","...","..."],'
         '"answer_index":0,"explanation":"...","source":"textbook",'
         '"source_excerpt":"","interpreted_content":"","visual_description":""}]}\n\n'
@@ -864,7 +865,7 @@ def _generate_claude_book_questions(text, query, subject_name=""):
         + "\n\nMATCHED EXCERPTS:\n"
         + matched_excerpts
     )
-
+    
     raw = _call_claude(_ai_api_key(), prompt, max_output_tokens=4000)
     payload = _parse_claude_json(raw)
     generated = payload.get("questions", [])
