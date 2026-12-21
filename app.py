@@ -811,39 +811,58 @@ def _book_subject_name(book_id):
     subject = next((s for s in data.get("subjects", []) if s.get("id") == book.get("subject_id")), None)
     return subject.get("name", "") if subject else book.get("name", "")
 
+def _build_book_overview_sample(text, max_chars=9000):
+    book = text or ""
+    if len(book) <= max_chars:
+        return book
+    chunk = max_chars // 3
+    mid_start = max(0, (len(book) // 2) - (chunk // 2))
+    tail_start = max(0, len(book) - chunk)
+    return (
+        "[START OF BOOK]\n"
+        + book[:chunk]
+        + "\n\n[MIDDLE OF BOOK]\n"
+        + book[mid_start:mid_start + chunk]
+        + "\n\n[END OF BOOK]\n"
+        + book[tail_start:]
+    )
+
 
 def _generate_claude_book_questions(text, query, subject_name=""):
     extract = _scan_book(text, query)
     source_text = "\n".join(extract).strip() if extract else ""
     has_excerpts = len(source_text) >= 100
 
-    book_sample = (text or "")[:6000]
-    book_excerpt = source_text[:18000] if has_excerpts else (text or "")[:12000]
+    whole_book_sample = _build_book_overview_sample(text, max_chars=9000)
+    matched_excerpts = source_text[:18000] if has_excerpts else "(No direct keyword matches found.)"
 
     prompt = (
         "You are creating a school quiz for a student.\n\n"
         f"STUDENT'S TOPIC: {query[:120]}\n"
         f"SUBJECT: {subject_name[:80]}\n\n"
-        "STEP 1 — DETECT READING LEVEL FROM THE PDF:\n"
-        "Inspect the wording, vocabulary, diagrams/examples, and concept depth in PDF SAMPLE.\n"
-        "Classify the book as one of: 'kids_elementary', 'middle_school', or 'high_school'.\n"
-        "Match EVERY question's difficulty, wording, and math/science depth to that level.\n"
-        "If the PDF is for kids, DO NOT ask 11th-grade, AP, or technical/jargon questions.\n\n"
-        "STEP 2 — GENERATE QUESTIONS:\n"
-        f"Return AT MOST {MIN_QUESTIONS} (and ideally {MIN_QUESTIONS}) clear multiple-choice "
-        "questions. Each must have 4 distinct options and 1 answer_index (0-3).\n"
-        "If the excerpts cover the topic, set source='textbook' and copy an exact "
-        "source_excerpt from TEXTBOOK EXCERPTS. Otherwise use source='general_knowledge' "
-        "and source_excerpt=''.\n\n"
+        "INSTRUCTIONS (FOLLOW IN ORDER):\n"
+        "1. CHECK THE WHOLE BOOK FIRST: Read BOTH WHOLE BOOK SAMPLE and MATCHED EXCERPTS "
+        "to see if the book covers the student's topic and has enough details for questions.\n"
+        "2. DETECT READING LEVEL FROM THE BOOK: Infer the book's actual grade/reading level "
+        "from its vocabulary, sentence length, and examples ('kids_elementary', 'middle_school', "
+        "or 'high_school'). Override subject-name bias: if the book is for kids, write simple, "
+        "kid-friendly questions with NO formulas, jargon, or 11th-grade complexity.\n"
+        "3. GENERATE QUESTIONS WITH FALLBACK: Aim for up to "
+        f"{MIN_QUESTIONS} multiple-choice questions (4 distinct options each, answer_index 0-3). "
+        "For each question, if the book has enough information on the topic, base it on the book "
+        "and set source='textbook' with an exact source_excerpt from the book. If the book does "
+        "NOT have enough information on the topic (or is too short/sparse), STILL generate the "
+        "questions on your own at that same reading level and set source='general_knowledge' "
+        "with source_excerpt=''.\n\n"
         "Return ONLY valid JSON (no Markdown):\n"
-        '{"detected_level":"kids_elementary","questions":[{"question":"...",'
-        '"options":["...","...","...","..."],"answer_index":0,"explanation":"...",'
-        '"source":"general_knowledge","source_excerpt":"","interpreted_content":"",'
-        '"visual_description":""}]}\n\n'
-        "PDF SAMPLE (for reading-level detection):\n"
-        + book_sample
-        + "\n\nTEXTBOOK EXCERPTS:\n"
-        + book_excerpt
+        '{"book_has_enough_info":true,"detected_level":"kids_elementary",'
+        '"questions":[{"question":"...","options":["...","...","...","..."],'
+        '"answer_index":0,"explanation":"...","source":"textbook",'
+        '"source_excerpt":"","interpreted_content":"","visual_description":""}]}\n\n'
+        "WHOLE BOOK SAMPLE (start, middle, end):\n"
+        + whole_book_sample
+        + "\n\nMATCHED EXCERPTS:\n"
+        + matched_excerpts
     )
 
     raw = _call_claude(_ai_api_key(), prompt, max_output_tokens=4000)
@@ -851,6 +870,9 @@ def _generate_claude_book_questions(text, query, subject_name=""):
     generated = payload.get("questions", [])
     if not isinstance(generated, list):
         return None, "Claude returned an invalid question list. Please try again."
+
+    normalized_book = _normalize_quote(text or "")
+    normalized_extract = _normalize_quote(source_text)
 
     questions = []
     for item in generated:
@@ -873,11 +895,12 @@ def _generate_claude_book_questions(text, query, subject_name=""):
         source = str(item.get("source", "general_knowledge")).strip().lower()
         if source not in ("textbook", "general_knowledge"):
             source = "general_knowledge"
-        if source == "textbook" and (
-            not has_excerpts
-            or not quote
-            or _normalize_quote(quote) not in _normalize_quote(source_text)
-        ):
+
+        norm_quote = _normalize_quote(quote)
+        in_book = bool(norm_quote) and (
+            norm_quote in normalized_extract or norm_quote in normalized_book
+        )
+        if source == "textbook" and not in_book:
             source = "general_knowledge"
             quote = ""
 
@@ -900,6 +923,7 @@ def _generate_claude_book_questions(text, query, subject_name=""):
     if not questions:
         return None, "Claude could not generate usable questions. Please try again."
     return questions, None
+
 
 
 def start_book_quiz(book_id, query):
