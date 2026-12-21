@@ -1333,6 +1333,11 @@ def _ai_api_key():
 def _call_claude(api_key, prompt, max_output_tokens=700):
     """Send a text request to Claude."""
     api_key = api_key or _ai_api_key()
+    print("Claude key diagnostic:")
+    print("Key exists:", bool(api_key))
+    print("Key length:", len(api_key))
+    print("Starts with sk-ant-:", api_key.startswith("sk-ant-"))
+    print("Contains whitespace:", any(c.isspace() for c in api_key))
 
     if not api_key:
         raise RuntimeError("Claude API key is not configured.")
